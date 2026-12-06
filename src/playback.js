@@ -10,7 +10,7 @@
 
 import { pickSettings, estimateBytes } from './sizing.js';
 
-export async function compressViaPlayback({ file, outName, settings, meta, onInfo, onProgress, signal }) {
+export async function compressViaPlayback({ file, outName, settings, meta, onInfo, onProgress, signal, control = {} }) {
   const {
     Input, Output, Conversion, BlobSource, ALL_FORMATS, Mp4OutputFormat, StreamTarget, BufferTarget,
     VideoSampleSource, VideoSample, Quality, canEncodeVideo, getFirstEncodableVideoCodec,
@@ -105,7 +105,11 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     let busy = false;
     let failed = null;
 
-    const resumeOnReturn = () => { if (!document.hidden && !video.ended && !busy) video.play().catch(() => {}); };
+    const canPlay = () => !document.hidden && !video.ended && !control.paused;
+    const resumeOnReturn = () => { if (canPlay() && !busy) video.play().catch(() => {}); };
+    // Pause / Resume buttons.
+    control.pause = () => video.pause();
+    control.resume = () => { if (canPlay() && !busy) video.play().catch(() => {}); };
     document.addEventListener('visibilitychange', resumeOnReturn);
     cleanup.push(() => document.removeEventListener('visibilitychange', resumeOnReturn));
 
@@ -129,7 +133,7 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
         if (!quick) { video.pause(); await p; }
         sample.close();
         busy = false;
-        if (!quick && wasPlaying && !document.hidden && !video.ended) video.play().catch(() => {});
+        if (!quick && wasPlaying && canPlay()) video.play().catch(() => {});
         onProgress?.(Math.min(0.99, t / m.duration));
       };
 
@@ -150,7 +154,7 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     });
 
     video.currentTime = 0;
-    await video.play();
+    if (!control.paused) await video.play();
     await finished;
     // The last frame may still be encoding.
     while (busy) await new Promise((r) => setTimeout(r, 20));

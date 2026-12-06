@@ -10,6 +10,15 @@ const MAX_BYTES = 2 * 1024 ** 3; // 2 GB hard limit per file
 const MB = 1024 * 1024;
 // Testing aid: ?playback forces the slow playback path for every video.
 const FORCE_PLAYBACK = new URLSearchParams(location.search).has('playback');
+// iPhone/iPad: Safari loses the video decoder when you leave the app, so we
+// pause on leave and resume on return instead of letting the job break.
+const IS_IOS = /iP(hone|ad|od)/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+let userPaused = false;  // Pause button
+let autoPaused = false;  // app is in the background (iPhone)
+let lastVisibleAt = Date.now();
+const RETURN_GRACE_MS = 1500; // codecs can report "unsupported" just after returning
+const isPaused = () => userPaused || autoPaused;
 
 const $ = (s) => document.querySelector(s);
 const picker = $('#picker');
@@ -50,6 +59,7 @@ function renderSettings() {
   $('#target-mb').value = settings.targetMB;
   for (const c of document.querySelectorAll('.chip')) c.classList.toggle('on', +c.dataset.mb === settings.targetMB);
   $('#opt-bg').checked = settings.background;
+  $('#bg-row').hidden = IS_IOS; // iPhone can't compress in the background
   $('#opt-notify').checked = settings.notify && notifyPermission() !== 'denied';
   const perm = notifyPermission();
   $('#notify-hint').textContent =
@@ -153,7 +163,7 @@ function updateSleep() {
   const before = done.reduce((s, j) => s + j.file.size, 0);
   const after = done.reduce((s, j) => s + j.result.size, 0);
   const line1 = running
-    ? `Video ${done.length + 1} of ${all.length} · ${Math.floor(running.progress * 100)}%`
+    ? `Video ${done.length + 1} of ${all.length} · ${Math.floor(running.progress * 100)}%${isPaused() ? ' · paused' : ''}`
     : `All done · ${done.length} of ${all.length}`;
   $('#sleep-1').textContent = line1;
   $('#sleep-2').textContent = done.length ? `Saved ${fmtBytes(Math.max(0, before - after))} so far` : '';
@@ -273,8 +283,14 @@ function getWorker() {
 
 function pump() {
   if (running) return;
-  // After an interruption, wait until the app is on screen again to restart.
-  if (document.hidden && queue[0]?.interrupted) return;
+  if (isPaused()) return;
+  // Starting a video while away (or a moment after returning) fails on iPhone.
+  if (IS_IOS && document.hidden) return;
+  const sinceVisible = Date.now() - lastVisibleAt;
+  if (queue[0]?.interrupted && sinceVisible < RETURN_GRACE_MS) {
+    setTimeout(pump, RETURN_GRACE_MS - sinceVisible + 50);
+    return;
+  }
   const job = queue.shift();
   if (!job) {
     releaseWakeLock();
@@ -296,9 +312,11 @@ function pump() {
   if (!job.corrected) job.note = null;
   render(job);
   keepOpen.hidden = false;
-  keepOpen.textContent = settings.background
-    ? 'You can switch tabs or apps. If iPhone pauses the work while you’re away, it restarts by itself when you come back.'
-    : 'Keep this screen open while compressing, or turn on “Keep going when I leave”.';
+  keepOpen.textContent = IS_IOS
+    ? 'iPhone pauses compression when you leave the app or lock the phone. It continues by itself when you come back. To leave it overnight, use 🌙 Sleep mode.'
+    : settings.background
+      ? 'You can switch tabs while it works.'
+      : 'Keep this tab open while compressing, or turn on “Keep going when I leave”.';
   requestWakeLock();
   if (settings.background) startKeepAlive();
   if (job.usePlayback || FORCE_PLAYBACK) { runPlayback(job); return; }
@@ -359,8 +377,15 @@ function onWorkerMessage(e) {
     case 'canceled':
       finish(job, { status: 'canceled' });
       break;
+    case 'paused':
+    case 'resumed':
+      job.paused = m.type === 'paused';
+      render(job);
+      updateSleep();
+      break;
     case 'error':
-      if (m.code === 'decode' && !job.triedPlayback) runPlayback(job);
+      if (wasInterrupted(job)) failOrRetry(job, m.message);
+      else if (m.code === 'decode' && !job.triedPlayback) runPlayback(job);
       else failOrRetry(job, m.message);
       break;
   }
@@ -370,6 +395,7 @@ function onWorkerMessage(e) {
 async function runPlayback(job) {
   job.triedPlayback = true;
   job.usePlayback = true;
+  job.wasHidden = document.hidden;
   worker?.postMessage({ type: 'delete', outName: job.outName });
   running = job;
   job.status = 'working';
@@ -377,6 +403,8 @@ async function runPlayback(job) {
   job.note = null;
   job.started = performance.now();
   job.abort = new AbortController();
+  job.control = { paused: isPaused() };
+  job.paused = isPaused();
   render(job);
   try {
     const res = await compressViaPlayback({
@@ -385,6 +413,7 @@ async function runPlayback(job) {
       settings: jobSettings(job),
       meta: job.meta,
       signal: job.abort.signal,
+      control: job.control,
       onInfo: (info) => { job.info = info; render(job); },
       onProgress: (p) => {
         job.progress = p;
@@ -402,19 +431,25 @@ async function runPlayback(job) {
   } catch (err) {
     console.error(err);
     if (err?.canceled) finish(job, { status: 'canceled' });
+    else if (wasInterrupted(job)) failOrRetry(job, String(err?.message || err));
     else finish(job, { status: 'error', error: String(err?.message || err) });
   }
 }
 
 // iPhone stops the video encoder when Safari goes to the background. If a job
 // fails after the app was hidden, restart it automatically instead of failing.
+// Did this job's error come from leaving the app (not from the video itself)?
+function wasInterrupted(job) {
+  return job.wasHidden || document.hidden || Date.now() - lastVisibleAt < RETURN_GRACE_MS + 1500;
+}
+
 function failOrRetry(job, message) {
   if (running === job) running = null;
-  if ((job.wasHidden || document.hidden) && job.attempts < 4) {
+  if (wasInterrupted(job) && job.attempts < 10) {
     worker?.postMessage({ type: 'delete', outName: job.outName });
     job.status = 'queued';
     job.interrupted = true;
-    job.note = 'Paused while you were away. Restarting…';
+    job.note = 'Interrupted while you were away. Restarting…';
     queue.unshift(job);
     render(job);
     pump();
@@ -463,10 +498,45 @@ const releaseWakeLock = () => { stopScreenOn(); exitSleep(); };
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     if (running) running.wasHidden = true;
+    if (IS_IOS) { autoPaused = true; applyPause(); }
   } else {
+    lastVisibleAt = Date.now();
     if (running) requestWakeLock();
-    pump(); // restart anything that was interrupted
+    if (autoPaused) {
+      // Give Safari a moment to get its video hardware back.
+      setTimeout(() => {
+        if (document.hidden) return;
+        autoPaused = false;
+        lastVisibleAt = Date.now();
+        applyPause();
+        pump();
+      }, 800);
+    } else pump();
   }
+});
+
+// ---- Pause / Resume -------------------------------------------------------
+
+function applyPause() {
+  const job = running;
+  if (job) {
+    if (job.control) {
+      job.control.paused = isPaused();
+      if (isPaused()) job.control.pause?.(); else job.control.resume?.();
+      job.paused = isPaused();
+      render(job);
+    } else if (worker) {
+      worker.postMessage({ type: isPaused() ? 'pause' : 'resume' });
+    }
+  }
+  updateSummary();
+  updateSleep();
+}
+const pauseBtn = $('#pause-btn');
+pauseBtn.addEventListener('click', () => {
+  userPaused = !userPaused;
+  applyPause();
+  if (!userPaused) { startScreenOn(); pump(); }
 });
 
 // ---- Saving --------------------------------------------------------------
@@ -610,6 +680,10 @@ function render(job) {
         const left = job.elapsed * (1 - job.progress) / job.progress;
         eta = ` · about ${fmtTime(left)} left`;
       }
+      if (job.paused || (isPaused() && job === running)) {
+        status.textContent = `Paused at ${pct}%` + (autoPaused && !userPaused ? ' · continues when you come back' : '');
+        break;
+      }
       status.textContent = job.info
         ? `${job.info.slow ? 'Compressing (ProRes mode, plays through once)' : 'Compressing'} ${pct}%${eta}`
         : 'Reading video…';
@@ -650,7 +724,9 @@ function updateSummary() {
   if (pending) text += ` · ${pending} left`;
   if (blocked) text += ` · ${blocked} need a bigger size`;
   summaryText.textContent = text;
-  $('#sleep-btn').hidden = !(pending > 0);
+  $('#sleep-btn').hidden = !(pending > 0) || userPaused;
+  pauseBtn.hidden = !(pending > 0);
+  pauseBtn.textContent = userPaused ? '▶ Resume' : '⏸ Pause';
   updateSleep();
   const unsaved = done.filter((j) => !j.saved).length;
   saveAllBtn.hidden = unsaved < 2;

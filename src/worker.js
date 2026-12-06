@@ -25,7 +25,7 @@ import {
 } from 'mediabunny';
 import { pickSettings, estimateBytes } from './sizing.js';
 
-let current = null; // { id, conversion, canceled }
+let current = null; // { id, conversion, canceled, paused, pauseCtl, resume }
 
 self.onmessage = async (e) => {
   const msg = e.data;
@@ -44,6 +44,17 @@ self.onmessage = async (e) => {
     if (current && current.id === msg.id) {
       current.canceled = true;
       try { await current.conversion?.cancel(); } catch {}
+      current.resume?.();
+    }
+  } else if (msg.type === 'pause') {
+    if (current && !current.paused) {
+      current.paused = true;
+      current.pauseCtl?.abort();
+    }
+  } else if (msg.type === 'resume') {
+    if (current && current.paused) {
+      current.paused = false;
+      current.resume?.();
     }
   } else if (msg.type === 'delete') {
     await deleteOutput(msg.outName);
@@ -113,8 +124,9 @@ async function deleteOutput(outName) {
 // ---- Main job ------------------------------------------------------------
 
 async function compress(id, file, outName, settings) {
-  current = { id, conversion: null, canceled: false };
+  current = { id, conversion: null, canceled: false, paused: false, pauseCtl: null, resume: null };
   const started = performance.now();
+  let pausedFor = 0;
   let disk = null;
   let input = null;
   try {
@@ -181,11 +193,27 @@ async function compress(id, file, outName, settings) {
       const now = performance.now();
       if (now - lastPost > 200 || p >= 1) {
         lastPost = now;
-        post({ type: 'progress', id, progress: p, elapsed: (now - started) / 1000 });
+        post({ type: 'progress', id, progress: p, elapsed: (now - started - pausedFor) / 1000 });
       }
     };
 
-    await conversion.execute();
+    // Run, stopping whenever we're asked to pause, until the video is done.
+    for (;;) {
+      if (current.paused) {
+        post({ type: 'paused', id });
+        const t = performance.now();
+        await new Promise((r) => { current.resume = r; });
+        current.resume = null;
+        pausedFor += performance.now() - t;
+        if (current.canceled) throw new ConversionCanceledError();
+        post({ type: 'resumed', id });
+      }
+      current.pauseCtl = new AbortController();
+      if (current.paused) current.pauseCtl.abort();
+      await conversion.execute({ pauseSignal: current.pauseCtl.signal });
+      if (conversion.state === 'done') break;
+      if (current.canceled) throw new ConversionCanceledError();
+    }
 
     let result;
     if (disk) {
@@ -195,7 +223,7 @@ async function compress(id, file, outName, settings) {
     }
     post({
       type: 'done', id, file: result, droppedAudio,
-      elapsed: (performance.now() - started) / 1000,
+      elapsed: (performance.now() - started - pausedFor) / 1000,
     });
   } catch (err) {
     if (disk) { try { disk.access.close(); } catch {} await deleteOutput(outName); }
