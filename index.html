@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0f1115" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Squeeze" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <title>Squeeze · Video Compressor</title>
+  </head>
+  <body>
+    <main class="app">
+      <header class="top">
+        <h1>Squeeze</h1>
+        <p class="sub">Compress videos on your phone. Nothing is uploaded.</p>
+      </header>
+
+      <div id="unsupported" class="notice error" hidden></div>
+
+      <label id="drop" class="drop" for="picker">
+        <input id="picker" type="file" accept="video/*,.mov,.mp4,.m4v,.mkv,.webm" multiple />
+        <span class="drop-title">Choose videos</span>
+        <span class="drop-hint">Select several at once · up to 2 GB each</span>
+      </label>
+
+      <div id="summary" class="summary" hidden>
+        <span id="summary-text"></span>
+        <div class="summary-actions">
+          <button id="save-all" class="btn" hidden>Save all</button>
+          <button id="clear" class="btn ghost">Clear</button>
+        </div>
+      </div>
+
+      <ul id="list" class="list"></ul>
+
+      <p id="keep-open" class="notice" hidden>
+        Keep this screen open while compressing. iPhone pauses the work if you switch apps or lock the screen.
+      </p>
+
+      <footer class="foot">
+        Uses your device's hardware video encoder. Works on iPhone with iOS&nbsp;17 or later, and in desktop Chrome, Edge and Safari.
+      </footer>
+    </main>
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>
