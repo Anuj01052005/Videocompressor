@@ -1,7 +1,7 @@
 import './style.css';
 import CompressWorker from './worker.js?worker';
 import { pickSettings, estimateBytes } from './sizing.js';
-import { startKeepAlive, stopKeepAlive, updateKeepAlive } from './background.js';
+import { startKeepAlive, stopKeepAlive, updateKeepAlive, startScreenOn, stopScreenOn } from './background.js';
 import * as history from './history.js';
 import { nudge, showToast, notify, notifyPermission, askNotifyPermission } from './nudge.js';
 
@@ -22,7 +22,6 @@ const queue = [];
 let running = null;
 let worker = null;
 let prober = null;
-let wakeLock = null;
 let seq = 0;
 
 // ---- Settings (remembered between visits) --------------------------------
@@ -119,7 +118,45 @@ checkSupport();
 // because iPhone only allows it to start from a tap.
 $('#drop').addEventListener('click', () => {
   if (settings.background) startKeepAlive();
+  startScreenOn(); // also needs a tap to start on iPhone
 });
+
+// ---- Sleep mode: black screen with a small progress line -----------------
+// For leaving the phone on the charger overnight. The screen stays on (iPhone
+// pauses work when it locks) but is black, which costs very little on OLED.
+const sleepEl = $('#sleep');
+let sleepTimer = null;
+function enterSleep() {
+  startScreenOn();
+  if (settings.background) startKeepAlive();
+  sleepEl.hidden = false;
+  updateSleep();
+  clearInterval(sleepTimer);
+  // Move the text now and then so nothing burns into the screen.
+  sleepTimer = setInterval(() => {
+    const t = $('#sleep-text');
+    t.style.top = `${15 + Math.random() * 65}%`;
+    t.style.left = `${5 + Math.random() * 30}%`;
+  }, 60_000);
+}
+function exitSleep() {
+  sleepEl.hidden = true;
+  clearInterval(sleepTimer);
+}
+function updateSleep() {
+  if (sleepEl.hidden) return;
+  const all = [...jobs.values()].filter((j) => j.status !== 'rejected');
+  const done = all.filter((j) => j.status === 'done');
+  const before = done.reduce((s, j) => s + j.file.size, 0);
+  const after = done.reduce((s, j) => s + j.result.size, 0);
+  const line1 = running
+    ? `Video ${done.length + 1} of ${all.length} · ${Math.floor(running.progress * 100)}%`
+    : `All done · ${done.length} of ${all.length}`;
+  $('#sleep-1').textContent = line1;
+  $('#sleep-2').textContent = done.length ? `Saved ${fmtBytes(Math.max(0, before - after))} so far` : '';
+}
+$('#sleep-btn').addEventListener('click', enterSleep);
+sleepEl.addEventListener('click', exitSleep);
 
 picker.addEventListener('change', () => {
   addFiles([...picker.files]);
@@ -150,25 +187,42 @@ function addFiles(files) {
       job.error = 'Not a video file.';
     } else {
       queue.push(job);
-      getProber().postMessage({ type: 'probe', id, file });
+      probeQueue.push(job);
     }
     jobs.set(id, job);
     render(job);
   }
   if (!running && queue.length && settings.background) startKeepAlive();
+  nextProbe();
   updateSummary();
   pump();
 }
 
 // A second worker just reads video details (duration, size, audio) right away,
 // so estimates and "too small" warnings show before compression starts.
+// One video at a time: reading 100+ videos at once can run iPhone out of memory.
+const probeQueue = [];
+let probing = false;
+function nextProbe() {
+  if (probing) return;
+  let job;
+  while ((job = probeQueue.shift()) && !jobs.has(job.id));
+  if (!job) return;
+  probing = true;
+  getProber().postMessage({ type: 'probe', id: job.id, file: job.file });
+}
+
 function getProber() {
   if (prober) return prober;
   prober = new CompressWorker();
+  prober.onerror = () => { prober.terminate(); prober = null; probing = false; nextProbe(); };
   prober.onmessage = (e) => {
     const m = e.data;
+    if (m.type !== 'probed') return;
+    probing = false;
+    nextProbe();
     const job = jobs.get(m.id);
-    if (!job || m.type !== 'probed' || !m.meta) return;
+    if (!job || !m.meta) return;
     job.meta = m.meta;
     if (job.status === 'queued' || job.status === 'blocked') plan(job);
     render(job);
@@ -261,6 +315,7 @@ function onWorkerMessage(e) {
       job.elapsed = m.elapsed;
       render(job);
       updateKeepAlive(`Compressing ${Math.floor(m.progress * 100)}%`, job.file.name);
+      updateSleep();
       break;
     case 'too-small':
       job.meta = m.meta;
@@ -358,15 +413,8 @@ function finish(job, patch, success = false) {
 
 // ---- Screen wake lock (while the app is open) -----------------------------
 
-async function requestWakeLock() {
-  try {
-    if (!wakeLock && 'wakeLock' in navigator && !document.hidden) {
-      wakeLock = await navigator.wakeLock.request('screen');
-      wakeLock.addEventListener('release', () => { wakeLock = null; });
-    }
-  } catch {}
-}
-function releaseWakeLock() { wakeLock?.release().catch(() => {}); wakeLock = null; }
+const requestWakeLock = startScreenOn;
+const releaseWakeLock = () => { stopScreenOn(); exitSleep(); };
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     if (running) running.wasHidden = true;
@@ -409,9 +457,13 @@ async function saveJobs(doneJobs) {
   showToast(many ? `${files.length} videos downloaded ✓` : 'Video downloaded ✓', 'Check your Downloads.');
 }
 
-saveAllBtn.addEventListener('click', () => {
-  const done = [...jobs.values()].filter((j) => j.status === 'done');
-  if (done.length) saveJobs(done);
+// iPhone's share sheet struggles with dozens of videos at once: save 10 per tap.
+const SAVE_BATCH = 10;
+saveAllBtn.addEventListener('click', async () => {
+  const unsaved = [...jobs.values()].filter((j) => j.status === 'done' && !j.saved);
+  if (!unsaved.length) return;
+  await saveJobs(unsaved.slice(0, SAVE_BATCH));
+  updateSummary();
 });
 
 $('#clear').addEventListener('click', () => {
@@ -550,7 +602,11 @@ function updateSummary() {
   if (pending) text += ` · ${pending} left`;
   if (blocked) text += ` · ${blocked} need a bigger size`;
   summaryText.textContent = text;
-  saveAllBtn.hidden = done.length < 2;
+  $('#sleep-btn').hidden = !(pending > 0);
+  updateSleep();
+  const unsaved = done.filter((j) => !j.saved).length;
+  saveAllBtn.hidden = unsaved < 2;
+  saveAllBtn.textContent = unsaved > SAVE_BATCH ? `Save next ${SAVE_BATCH} (${unsaved} unsaved)` : `Save all (${unsaved})`;
 }
 
 // ---- History -------------------------------------------------------------

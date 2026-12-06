@@ -62,6 +62,7 @@
       <div id="summary" class="summary" hidden>
         <span id="summary-text"></span>
         <div class="summary-actions">
+          <button id="sleep-btn" class="btn ghost" hidden>🌙 Sleep mode</button>
           <button id="save-all" class="btn" hidden>Save all</button>
           <button id="clear" class="btn ghost">Clear</button>
         </div>
@@ -84,6 +85,14 @@
         Uses your device's hardware video encoder. Works on iPhone with iOS&nbsp;17 or later, and in desktop Chrome, Edge and Safari.
       </footer>
     </main>
+
+    <div id="sleep" class="sleep" hidden>
+      <div id="sleep-text" class="sleep-text">
+        <div id="sleep-1"></div>
+        <div id="sleep-2"></div>
+        <div class="sleep-3">Keep it plugged in · tap to wake</div>
+      </div>
+    </div>
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 

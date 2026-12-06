@@ -126,3 +126,9 @@ body {
 .toast span { font-size: 13px; color: #444; }
 
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; opacity: 0; }
+
+/* ---- Sleep mode ---- */
+.sleep { position: fixed; inset: 0; background: #000; z-index: 20; cursor: pointer; }
+.sleep-text { position: absolute; top: 40%; left: 10%; color: #3a3d44; font-size: 15px; line-height: 1.6; transition: top 2s, left 2s; }
+.sleep-text #sleep-1 { color: #5a5f69; font-size: 20px; font-weight: 600; }
+.sleep-3 { font-size: 12px; margin-top: 6px; }
