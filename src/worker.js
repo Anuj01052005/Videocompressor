@@ -21,14 +21,25 @@ import {
   ALL_FORMATS,
   Quality,
   getFirstEncodableVideoCodec,
+  canEncodeVideo,
 } from 'mediabunny';
+import { pickSettings, estimateBytes } from './sizing.js';
 
 let current = null; // { id, conversion, canceled }
 
 self.onmessage = async (e) => {
   const msg = e.data;
   if (msg.type === 'compress') {
-    await compress(msg.id, msg.file, msg.outName);
+    await compress(msg.id, msg.file, msg.outName, msg.settings);
+  } else if (msg.type === 'probe') {
+    try {
+      const input = new Input({ source: new BlobSource(msg.file), formats: ALL_FORMATS });
+      const meta = await probe(input, msg.file);
+      input.dispose?.();
+      post({ type: 'probed', id: msg.id, meta });
+    } catch (err) {
+      post({ type: 'probed', id: msg.id, meta: null, message: friendly(err) });
+    }
   } else if (msg.type === 'cancel') {
     if (current && current.id === msg.id) {
       current.canceled = true;
@@ -41,31 +52,28 @@ self.onmessage = async (e) => {
 
 const post = (m) => self.postMessage(m);
 
-// ---- Auto settings -------------------------------------------------------
+// ---- Reading the source --------------------------------------------------
 
-// Balanced: cap at 1080p (short edge) / 1920 (long edge), and pick a bitrate
-// from the picture size and frame rate. Never go above ~55% of the source
-// bitrate, so the result is always meaningfully smaller.
-function pickSettings({ width, height, fps, sourceBitrate }) {
-  const longEdge = Math.max(width, height);
-  const shortEdge = Math.min(width, height);
-  const scale = Math.min(1, 1920 / longEdge, 1080 / shortEdge);
-  const outW = even(width * scale);
-  const outH = even(height * scale);
-
-  const f = fps && isFinite(fps) ? fps : 30;
-  // Frames above 30 fps cost less than proportionally (they're very similar).
-  const effectiveFps = Math.min(f, 30) + Math.max(0, f - 30) * 0.4;
-  const BITS_PER_PIXEL = 0.06; // H.264 @ 1080p30 -> ~3.7 Mbps
-  let bitrate = outW * outH * effectiveFps * BITS_PER_PIXEL;
-  if (sourceBitrate && isFinite(sourceBitrate)) {
-    bitrate = Math.min(bitrate, sourceBitrate * 0.55);
+async function probe(input, file) {
+  const video = await input.getPrimaryVideoTrack();
+  if (!video) throw new Error('No video track found in this file.');
+  const duration = await input.computeDuration();
+  const width = await video.getDisplayWidth();
+  const height = await video.getDisplayHeight();
+  const fps = (await video.computePacketStats(120)).averagePacketRate;
+  let audioBitrate = 0;
+  const audio = await input.getPrimaryAudioTrack();
+  if (audio) {
+    try { audioBitrate = (await audio.computePacketStats(200)).averageBitrate || 0; } catch {}
+    if (!isFinite(audioBitrate)) audioBitrate = 0;
+    if (!audioBitrate) audioBitrate = 192_000; // safe guess for phone audio
   }
-  bitrate = Math.max(bitrate, 500_000);
-  return { outW, outH, bitrate: Math.round(bitrate), resized: scale < 1 };
+  // Codec we'll encode with: HEVC (what iPhones record in, ~40% smaller at the
+  // same quality) when the device can encode it, otherwise H.264.
+  const codec = (await getFirstEncodableVideoCodec(['hevc', 'avc'], { width: 1920, height: 1080, bitrate: 3e6 }))
+    ?? (await getFirstEncodableVideoCodec(['avc', 'hevc', 'vp9', 'av1'], { width: 1280, height: 720, bitrate: 2e6 }));
+  return { duration, width, height, fps, audioBitrate, codec, size: file.size };
 }
-
-const even = (n) => Math.max(2, Math.round(n / 2) * 2);
 
 // ---- Output on disk (OPFS) ----------------------------------------------
 
@@ -104,37 +112,34 @@ async function deleteOutput(outName) {
 
 // ---- Main job ------------------------------------------------------------
 
-async function compress(id, file, outName) {
+async function compress(id, file, outName, settings) {
   current = { id, conversion: null, canceled: false };
   const started = performance.now();
   let disk = null;
   let input = null;
   try {
     input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+    const meta = await probe(input, file);
     const video = await input.getPrimaryVideoTrack();
-    if (!video) throw new Error('No video track found in this file.');
     if (!(await video.canDecode())) {
       throw new Error(`This browser can't decode ${(await video.getCodec()) ?? 'this'} video.`);
     }
+    if (!meta.codec) throw new Error("This device can't encode video. Update to iOS 17 or later.");
 
-    const duration = await input.computeDuration();
-    const width = await video.getDisplayWidth();
-    const height = await video.getDisplayHeight();
-    const stats = await video.computePacketStats(120);
-    const fps = stats.averagePacketRate;
-    const sourceBitrate = duration > 0 ? (file.size * 8) / duration : null;
-
-    const s = pickSettings({ width, height, fps, sourceBitrate });
-    const codec = await getFirstEncodableVideoCodec(['avc', 'hevc', 'vp9', 'av1'], {
-      width: s.outW,
-      height: s.outH,
-      bitrate: s.bitrate,
-    });
-    if (!codec) throw new Error("This device can't encode video. Update to iOS 17 or later.");
+    const s = pickSettings(meta, settings);
+    if (s.tooSmall) {
+      post({ type: 'too-small', id, minBytes: s.minBytes, meta });
+      return;
+    }
+    let codec = s.codec;
+    if (!(await canEncodeVideo(codec, { width: s.outW, height: s.outH, bitrate: s.bitrate }))) {
+      codec = await getFirstEncodableVideoCodec(['avc', 'hevc', 'vp9', 'av1'], { width: s.outW, height: s.outH, bitrate: s.bitrate });
+      if (!codec) throw new Error("This device can't encode video at this size.");
+    }
 
     post({
       type: 'info', id,
-      info: { width, height, outW: s.outW, outH: s.outH, fps, duration, bitrate: s.bitrate, codec },
+      info: { ...meta, outW: s.outW, outH: s.outH, outFps: s.fps, bitrate: s.bitrate, codec, estimate: estimateBytes(meta, s) },
     });
 
     disk = await openDiskTarget(outName);
@@ -148,8 +153,9 @@ async function compress(id, file, outName) {
       showWarnings: false,
       video: {
         width: s.resized ? s.outW : undefined,
+        frameRate: meta.fps > 31 ? s.fps : undefined, // 60 -> 30 fps halves the work
         codec,
-        quality: new Quality({ bitrate: s.bitrate, bitrateMode: 'variable' }),
+        quality: new Quality({ bitrate: s.bitrate, bitrateMode: s.bitrateMode }),
         forceTranscode: true,
         // Browsers already pick the hardware encoder when one exists; requiring
         // it makes configure() fail on devices/videos the hardware can't take.

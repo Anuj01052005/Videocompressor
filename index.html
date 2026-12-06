@@ -22,6 +22,37 @@
 
       <div id="unsupported" class="notice error" hidden></div>
 
+      <section class="card settings">
+        <div class="seg" role="tablist">
+          <button id="mode-auto" class="seg-btn" role="tab">Auto</button>
+          <button id="mode-target" class="seg-btn" role="tab">Custom size</button>
+        </div>
+        <p id="mode-auto-hint" class="hint">Best size for good quality: up to 1080p, 30&nbsp;fps.</p>
+        <div id="target-box" class="target" hidden>
+          <label class="target-input">
+            <input id="target-mb" type="number" inputmode="decimal" min="1" step="1" />
+            <span>MB per video</span>
+          </label>
+          <div class="chips">
+            <button class="chip" data-mb="16">16 MB</button>
+            <button class="chip" data-mb="25">25 MB</button>
+            <button class="chip" data-mb="50">50 MB</button>
+            <button class="chip" data-mb="100">100 MB</button>
+          </div>
+          <p class="hint">Each video is made about this size. Resolution is lowered when needed. Each video has a minimum size, shown if your target is too small.</p>
+        </div>
+        <div class="toggles">
+          <label class="toggle">
+            <span><b>Keep going when I leave</b><small>Switch tabs or apps while it works</small></span>
+            <input id="opt-bg" type="checkbox" switch />
+          </label>
+          <label class="toggle">
+            <span><b>Notify me when done</b><small id="notify-hint">Sound and notification when finished</small></span>
+            <input id="opt-notify" type="checkbox" switch />
+          </label>
+        </div>
+      </section>
+
       <label id="drop" class="drop" for="picker">
         <input id="picker" type="file" accept="video/*,.mov,.mp4,.m4v,.mkv,.webm" multiple />
         <span class="drop-title">Choose videos</span>
@@ -38,14 +69,28 @@
 
       <ul id="list" class="list"></ul>
 
-      <p id="keep-open" class="notice" hidden>
-        Keep this screen open while compressing. iPhone pauses the work if you switch apps or lock the screen.
-      </p>
+      <p id="keep-open" class="notice" hidden></p>
+
+      <section id="history" class="card history" hidden>
+        <div class="row">
+          <h2>History</h2>
+          <button id="history-clear" class="btn ghost small">Clear history</button>
+        </div>
+        <p id="history-total" class="hint"></p>
+        <ul id="history-list" class="hlist"></ul>
+      </section>
 
       <footer class="foot">
         Uses your device's hardware video encoder. Works on iPhone with iOS&nbsp;17 or later, and in desktop Chrome, Edge and Safari.
       </footer>
     </main>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <!-- iOS gives a haptic tap when a switch is toggled; used for the "done" nudge. -->
+    <input id="haptic" class="sr" type="checkbox" switch aria-hidden="true" tabindex="-1" />
+    <label id="haptic-label" class="sr" for="haptic" aria-hidden="true"></label>
+
     <script type="module" src="./src/main.js"></script>
   </body>
 </html>
