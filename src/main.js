@@ -446,7 +446,7 @@ async function runPlayback(job) {
         updateSleep();
       },
     });
-    if (job.stalled) return;
+    if (job.stalled || job.removed) return;
     if (res.tooSmall) {
       onWorkerMessage({ data: { type: 'too-small', id: job.id, minBytes: res.minBytes, meta: res.meta } });
     } else {
@@ -454,7 +454,7 @@ async function runPlayback(job) {
     }
   } catch (err) {
     console.error(err);
-    if (job.stalled) return; // the watchdog already restarted it
+    if (job.stalled || job.removed) return; // already restarted or removed
     if (err?.canceled) finish(job, { status: 'canceled' });
     else if (wasInterrupted(job)) failOrRetry(job, String(err?.message || err));
     else finish(job, { status: 'error', error: String(err?.message || err) });
@@ -647,20 +647,26 @@ $('#clear').addEventListener('click', () => {
 });
 
 function removeJob(job) {
-  if (job.status === 'working') {
-    if (job.abort) job.abort.abort();
-    else worker?.postMessage({ type: 'cancel', id: job.id });
-    return;
+  if (job.status === 'working' && running === job) {
+    // Stop it right now, whatever stage it's in (even if the worker is stuck):
+    // shut the worker down instead of asking it nicely.
+    job.removed = true;
+    if (job.control) job.abort?.abort();
+    if (worker) { worker.terminate(); worker = null; }
+    running = null;
+    setTimeout(() => deleteOutputHere(job.outName), 500); // after the worker lets go of it
   }
   const qi = queue.indexOf(job);
   if (qi >= 0) queue.splice(qi, 1);
-  if (job.status === 'done' && job.result !== job.file) {
-    getWorker().postMessage({ type: 'delete', outName: job.outName });
-  }
+  if (job.status === 'done' && job.result !== job.file) deleteOutputHere(job.outName);
   job.el?.remove();
   jobs.delete(job.id);
   updateSummary();
   pump();
+}
+
+async function deleteOutputHere(name) {
+  try { await (await navigator.storage.getDirectory()).removeEntry(name); } catch {}
 }
 
 // ---- Rendering a job -----------------------------------------------------
@@ -712,7 +718,7 @@ function render(job) {
   save.hidden = job.status !== 'done';
   save.textContent = job.saved ? 'Saved ✓' : 'Save';
   useMin.hidden = job.status !== 'blocked';
-  el.querySelector('.x').setAttribute('aria-label', job.status === 'working' ? 'Cancel' : 'Remove');
+  el.querySelector('.x').setAttribute('aria-label', job.status === 'working' ? 'Cancel and remove' : 'Remove');
 
   const estimate = job.plan?.estimate ? `about ${fmtBytes(job.plan.estimate)}` : '';
   switch (job.status) {
