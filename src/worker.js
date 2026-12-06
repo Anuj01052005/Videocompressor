@@ -122,7 +122,9 @@ async function compress(id, file, outName, settings) {
     const meta = await probe(input, file);
     const video = await input.getPrimaryVideoTrack();
     if (!(await video.canDecode())) {
-      throw new Error(`This browser can't decode ${(await video.getCodec()) ?? 'this'} video.`);
+      const err = new Error(`This browser can't decode ${(await video.getCodec()) ?? 'this'} video.`);
+      err.code = 'decode';
+      throw err;
     }
     if (!meta.codec) throw new Error("This device can't encode video. Update to iOS 17 or later.");
 
@@ -201,7 +203,9 @@ async function compress(id, file, outName, settings) {
       post({ type: 'canceled', id });
     } else {
       console.error(err);
-      post({ type: 'error', id, message: friendly(err) });
+      // Decoder problems can often be worked around by the playback fallback.
+      const code = err?.code === 'decode' || /decod/i.test(String(err?.message || err)) ? 'decode' : undefined;
+      post({ type: 'error', id, message: friendly(err), code });
     }
   } finally {
     try { input?.dispose?.(); } catch {}

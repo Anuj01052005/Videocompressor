@@ -3,10 +3,13 @@ import CompressWorker from './worker.js?worker';
 import { pickSettings, estimateBytes } from './sizing.js';
 import { startKeepAlive, stopKeepAlive, updateKeepAlive, startScreenOn, stopScreenOn } from './background.js';
 import * as history from './history.js';
+import { compressViaPlayback } from './playback.js';
 import { nudge, showToast, notify, notifyPermission, askNotifyPermission } from './nudge.js';
 
 const MAX_BYTES = 2 * 1024 ** 3; // 2 GB hard limit per file
 const MB = 1024 * 1024;
+// Testing aid: ?playback forces the slow playback path for every video.
+const FORCE_PLAYBACK = new URLSearchParams(location.search).has('playback');
 
 const $ = (s) => document.querySelector(s);
 const picker = $('#picker');
@@ -298,6 +301,7 @@ function pump() {
     : 'Keep this screen open while compressing, or turn on “Keep going when I leave”.';
   requestWakeLock();
   if (settings.background) startKeepAlive();
+  if (job.usePlayback || FORCE_PLAYBACK) { runPlayback(job); return; }
   getWorker().postMessage({ type: 'compress', id: job.id, file: job.file, outName: job.outName, settings: jobSettings(job) });
 }
 
@@ -356,8 +360,49 @@ function onWorkerMessage(e) {
       finish(job, { status: 'canceled' });
       break;
     case 'error':
-      failOrRetry(job, m.message);
+      if (m.code === 'decode' && !job.triedPlayback) runPlayback(job);
+      else failOrRetry(job, m.message);
       break;
+  }
+}
+
+// Slow but sure path for ProRes and decoder failures (see playback.js).
+async function runPlayback(job) {
+  job.triedPlayback = true;
+  job.usePlayback = true;
+  worker?.postMessage({ type: 'delete', outName: job.outName });
+  running = job;
+  job.status = 'working';
+  job.progress = 0;
+  job.note = null;
+  job.started = performance.now();
+  job.abort = new AbortController();
+  render(job);
+  try {
+    const res = await compressViaPlayback({
+      file: job.file,
+      outName: job.outName,
+      settings: jobSettings(job),
+      meta: job.meta,
+      signal: job.abort.signal,
+      onInfo: (info) => { job.info = info; render(job); },
+      onProgress: (p) => {
+        job.progress = p;
+        job.elapsed = (performance.now() - job.started) / 1000;
+        render(job);
+        updateKeepAlive(`Compressing ${Math.floor(p * 100)}%`, job.file.name);
+        updateSleep();
+      },
+    });
+    if (res.tooSmall) {
+      onWorkerMessage({ data: { type: 'too-small', id: job.id, minBytes: res.minBytes, meta: res.meta } });
+    } else {
+      onWorkerMessage({ data: { type: 'done', id: job.id, file: res.file, elapsed: (performance.now() - job.started) / 1000 } });
+    }
+  } catch (err) {
+    console.error(err);
+    if (err?.canceled) finish(job, { status: 'canceled' });
+    else finish(job, { status: 'error', error: String(err?.message || err) });
   }
 }
 
@@ -476,7 +521,8 @@ $('#clear').addEventListener('click', () => {
 
 function removeJob(job) {
   if (job.status === 'working') {
-    worker?.postMessage({ type: 'cancel', id: job.id });
+    if (job.abort) job.abort.abort();
+    else worker?.postMessage({ type: 'cancel', id: job.id });
     return;
   }
   const qi = queue.indexOf(job);
@@ -564,7 +610,9 @@ function render(job) {
         const left = job.elapsed * (1 - job.progress) / job.progress;
         eta = ` · about ${fmtTime(left)} left`;
       }
-      status.textContent = job.info ? `Compressing ${pct}%${eta}` : 'Reading video…';
+      status.textContent = job.info
+        ? `${job.info.slow ? 'Compressing (ProRes mode, plays through once)' : 'Compressing'} ${pct}%${eta}`
+        : 'Reading video…';
       break;
     }
     case 'done': {
