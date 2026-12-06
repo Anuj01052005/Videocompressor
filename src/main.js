@@ -59,9 +59,13 @@ function renderSettings() {
   $('#target-mb').value = settings.targetMB;
   for (const c of document.querySelectorAll('.chip')) c.classList.toggle('on', +c.dataset.mb === settings.targetMB);
   $('#opt-bg').checked = settings.background;
-  $('#bg-row').hidden = IS_IOS; // iPhone can't compress in the background
   $('#opt-notify').checked = settings.notify && notifyPermission() !== 'denied';
   const perm = notifyPermission();
+  $('#bg-hint').textContent = IS_IOS
+    ? (settings.background
+      ? 'Keeps working in other tabs. If iPhone interrupts it, that video restarts when you come back.'
+      : 'Pauses when you leave and continues where it stopped when you come back.')
+    : 'Switch tabs or apps while it works';
   $('#notify-hint').textContent =
     perm === 'unsupported' ? 'Sound when finished. For notifications, add this app to your Home Screen first.'
     : perm === 'denied' ? 'Notifications are blocked in Settings. You’ll still get a sound.'
@@ -97,6 +101,7 @@ for (const c of document.querySelectorAll('.chip')) {
 $('#opt-bg').addEventListener('change', (e) => {
   settings.background = e.target.checked;
   saveSettings();
+  renderSettings();
   if (!settings.background) stopKeepAlive();
   else if (running) startKeepAlive();
 });
@@ -223,7 +228,15 @@ function nextProbe() {
   if (!job) return;
   probing = true;
   getProber().postMessage({ type: 'probe', id: job.id, file: job.file });
+  // Don't let one unreadable video block the rest.
+  clearTimeout(probeTimer);
+  probeTimer = setTimeout(() => {
+    if (!probing) return;
+    prober?.terminate(); prober = null; probing = false;
+    nextProbe();
+  }, 20_000);
 }
+let probeTimer = null;
 
 function getProber() {
   if (prober) return prober;
@@ -232,6 +245,7 @@ function getProber() {
   prober.onmessage = (e) => {
     const m = e.data;
     if (m.type !== 'probed') return;
+    clearTimeout(probeTimer);
     probing = false;
     nextProbe();
     const job = jobs.get(m.id);
@@ -284,8 +298,8 @@ function getWorker() {
 function pump() {
   if (running) return;
   if (isPaused()) return;
-  // Starting a video while away (or a moment after returning) fails on iPhone.
-  if (IS_IOS && document.hidden) return;
+  // On iPhone, a video that already failed while away waits until you're back.
+  if (IS_IOS && document.hidden && (!settings.background || queue[0]?.interrupted)) return;
   const sinceVisible = Date.now() - lastVisibleAt;
   if (queue[0]?.interrupted && sinceVisible < RETURN_GRACE_MS) {
     setTimeout(pump, RETURN_GRACE_MS - sinceVisible + 50);
@@ -309,16 +323,20 @@ function pump() {
   job.wasHidden = document.hidden;
   job.interrupted = false;
   job.attempts++;
+  job.lastActivity = Date.now();
   if (!job.corrected) job.note = null;
   render(job);
   keepOpen.hidden = false;
   keepOpen.textContent = IS_IOS
-    ? 'iPhone pauses compression when you leave the app or lock the phone. It continues by itself when you come back. To leave it overnight, use 🌙 Sleep mode.'
+    ? (settings.background
+      ? 'You can switch tabs. Locking the phone stops it, so for overnight use 🌙 Sleep mode.'
+      : 'Compression pauses when you leave and continues when you come back. For overnight use 🌙 Sleep mode.')
     : settings.background
       ? 'You can switch tabs while it works.'
       : 'Keep this tab open while compressing, or turn on “Keep going when I leave”.';
   requestWakeLock();
   if (settings.background) startKeepAlive();
+  job.stalled = false;
   if (job.usePlayback || FORCE_PLAYBACK) { runPlayback(job); return; }
   getWorker().postMessage({ type: 'compress', id: job.id, file: job.file, outName: job.outName, settings: jobSettings(job) });
 }
@@ -327,6 +345,7 @@ function onWorkerMessage(e) {
   const m = e.data;
   const job = jobs.get(m.id);
   if (!job) return;
+  job.lastActivity = Date.now();
   switch (m.type) {
     case 'info':
       job.info = m.info;
@@ -404,6 +423,8 @@ async function runPlayback(job) {
   job.started = performance.now();
   job.abort = new AbortController();
   job.control = { paused: isPaused() };
+  job.lastActivity = Date.now();
+  job.stalled = false;
   job.paused = isPaused();
   render(job);
   try {
@@ -414,8 +435,10 @@ async function runPlayback(job) {
       meta: job.meta,
       signal: job.abort.signal,
       control: job.control,
-      onInfo: (info) => { job.info = info; render(job); },
+      onInfo: (info) => { job.info = info; job.lastActivity = Date.now(); render(job); },
       onProgress: (p) => {
+        if (job.stalled) return;
+        job.lastActivity = Date.now();
         job.progress = p;
         job.elapsed = (performance.now() - job.started) / 1000;
         render(job);
@@ -423,6 +446,7 @@ async function runPlayback(job) {
         updateSleep();
       },
     });
+    if (job.stalled) return;
     if (res.tooSmall) {
       onWorkerMessage({ data: { type: 'too-small', id: job.id, minBytes: res.minBytes, meta: res.meta } });
     } else {
@@ -430,6 +454,7 @@ async function runPlayback(job) {
     }
   } catch (err) {
     console.error(err);
+    if (job.stalled) return; // the watchdog already restarted it
     if (err?.canceled) finish(job, { status: 'canceled' });
     else if (wasInterrupted(job)) failOrRetry(job, String(err?.message || err));
     else finish(job, { status: 'error', error: String(err?.message || err) });
@@ -498,10 +523,10 @@ const releaseWakeLock = () => { stopScreenOn(); exitSleep(); };
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     if (running) running.wasHidden = true;
-    if (IS_IOS) { autoPaused = true; applyPause(); }
+    if (IS_IOS && !settings.background) { autoPaused = true; applyPause(); }
   } else {
     lastVisibleAt = Date.now();
-    if (running) requestWakeLock();
+    if (running) { running.lastActivity = Date.now(); requestWakeLock(); }
     if (autoPaused) {
       // Give Safari a moment to get its video hardware back.
       setTimeout(() => {
@@ -514,6 +539,37 @@ document.addEventListener('visibilitychange', () => {
     } else pump();
   }
 });
+
+// ---- Watchdog: restart a video that stopped making progress ----------------
+// iPhone can silently freeze or kill the background worker; without this the
+// video would sit on "Reading video…" forever.
+const STALL_MS = 45_000;
+setInterval(() => {
+  const job = running;
+  if (!job || isPaused() || document.hidden) return;
+  if (Date.now() - lastVisibleAt < 5000) return;
+  if (Date.now() - (job.lastActivity || 0) < STALL_MS) return;
+  restartStalled(job);
+}, 5000);
+
+function restartStalled(job) {
+  console.warn('Video stalled, restarting', job.file.name);
+  job.stalled = true;
+  if (job.control) job.abort?.abort();
+  if (worker) { worker.terminate(); worker = null; }
+  running = null;
+  if (job.attempts >= 10) {
+    finish(job, { status: 'error', error: 'This video keeps getting stuck. Try it again on its own.' });
+    return;
+  }
+  job.status = 'queued';
+  job.interrupted = false;
+  job.info = null;
+  job.note = 'Got stuck. Restarting…';
+  queue.unshift(job);
+  render(job);
+  pump();
+}
 
 // ---- Pause / Resume -------------------------------------------------------
 
@@ -535,6 +591,7 @@ function applyPause() {
 const pauseBtn = $('#pause-btn');
 pauseBtn.addEventListener('click', () => {
   userPaused = !userPaused;
+  if (running) running.lastActivity = Date.now();
   applyPause();
   if (!userPaused) { startScreenOn(); pump(); }
 });
