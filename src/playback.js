@@ -210,16 +210,17 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     // ProRes (and other formats where every frame is a full picture) can jump
     // straight to any frame cheaply, so step through frame by frame: exact,
     // smooth, and independent of how fast the phone can play the video.
-    const stepMode = !['avc', 'hevc', 'vp8', 'vp9', 'av1'].includes(sourceCodec)
-      || new URLSearchParams(location.search).has('step'); // testing aid
+    // Every format uses this now; the old play-and-pause-per-frame way (?oldplay)
+    // ran far slower than real time on iPhone (a 38 s 4K60 clip took 6 min).
+    const stepMode = !new URLSearchParams(location.search).has('oldplay'); // testing aid
 
     if (stepMode) {
       // Seek, and learn which frame is actually on screen: the browser reports
       // the shown frame's own timestamp (mediaTime) when it paints it.
       let rvfc = 'requestVideoFrameCallback' in video, rvfcMisses = 0;
-      const seekTo = (t) => new Promise((resolve, reject) => {
+      const seekOnce = (t, ms) => new Promise((resolve, reject) => {
         let seeked = false, mt = null, done = false, grace = 0;
-        const timeout = setTimeout(() => reject(new Error('Safari stopped responding while reading this video.')), 20000);
+        const timeout = setTimeout(() => reject(new Error('Safari stopped responding while reading this video.')), ms);
         const finish = () => { if (done) return; done = true; clearTimeout(timeout); clearTimeout(grace); resolve(mt); };
         if (rvfc) video.requestVideoFrameCallback((_now, md) => { mt = md.mediaTime; rvfcMisses = 0; if (seeked) finish(); });
         const onSeeked = () => {
@@ -231,6 +232,14 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
         video.addEventListener('seeked', onSeeked);
         video.currentTime = t;
       });
+      // Huge 4K ProRes files can take a long time to seek: wait longer and
+      // try again (slightly off the same spot) before giving up.
+      const seekTo = async (t) => {
+        for (let i = 0; ; i++) {
+          try { return await seekOnce(i ? Math.max(0, t - 0.001 * i) : t, i ? 60000 : 30000); }
+          catch (e) { checkAbort(); if (i >= 2) throw e; }
+        }
+      };
       // The moment output frame k is taken from: the middle of the first source
       // frame inside it. (The middle of the output frame lands exactly between
       // two source frames when going from 60 to 30 fps, and the browser then
