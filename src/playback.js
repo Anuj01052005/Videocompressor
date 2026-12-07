@@ -10,6 +10,42 @@
 // Audio is handled by Mediabunny (copied untouched when possible).
 
 import { pickSettings, estimateBytes } from './sizing.js';
+import DiskWorker from './worker.js?worker';
+
+// A stream that writes to a file on disk through a worker, for when this
+// browser can't write files from the page itself (iPhone Safari). Keeps the
+// result off memory and safe if iPhone reloads the app.
+async function workerWritable(outName) {
+  const w = new DiskWorker();
+  let failed = null, closed = null;
+  const opened = new Promise((resolve, reject) => {
+    w.onmessage = (e) => {
+      const m = e.data;
+      if (m.outName !== outName) return;
+      if (m.type === 'w-error') { failed = new Error(m.message); reject(failed); closed?.reject(failed); }
+      if (m.type === 'w-closed') closed?.resolve();
+    };
+    w.onerror = () => { failed = new Error('Couldn’t write the video to storage.'); reject(failed); closed?.reject(failed); };
+    setTimeout(resolve, 300); // no error by now: it opened
+  });
+  w.postMessage({ type: 'w-open', outName });
+  await opened;
+  const writable = new WritableStream({
+    write(chunk) {
+      if (failed) throw failed;
+      const data = chunk.data.slice().buffer; // own copy: the original may be reused
+      w.postMessage({ type: 'w-write', outName, data, at: chunk.position }, [data]);
+    },
+    close() {
+      return new Promise((resolve, reject) => {
+        closed = { resolve, reject };
+        w.postMessage({ type: 'w-close', outName });
+      }).finally(() => w.terminate());
+    },
+    abort() { w.postMessage({ type: 'w-abort', outName }); setTimeout(() => w.terminate(), 1000); },
+  });
+  return writable;
+}
 const NOCHECK = new URLSearchParams(location.search).has('nocheck'); // testing aid
 
 export async function compressViaPlayback({ file, outName, settings, meta, onInfo, onProgress, signal, control = {}, container = null }) {
@@ -91,8 +127,15 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     try {
       const dir = await navigator.storage.getDirectory();
       fileHandle = await dir.getFileHandle(outName, { create: true });
-      if (new URLSearchParams(location.search).has('memout')) throw new Error('test'); // testing aid: in-memory result
-      const writable = await fileHandle.createWritable();
+      let writable;
+      const params = new URLSearchParams(location.search);
+      try {
+        if (params.has('memout') || params.has('workerout')) throw new Error('test'); // testing aids
+        writable = await fileHandle.createWritable();
+      } catch {
+        if (params.has('memout')) throw new Error('test');
+        writable = await workerWritable(outName);
+      }
       target = new StreamTarget(writable, { chunked: true, chunkSize: 4 * 1024 * 1024 });
     } catch {
       fileHandle = null;

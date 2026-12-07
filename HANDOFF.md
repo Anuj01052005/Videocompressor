@@ -12,7 +12,7 @@ On-device video compressor for iPhone (home-screen web app). Live at the repo's 
   - Custom size: >3% over target → redone up to twice (2nd time one picture size smaller), then kept with a note.
   - Changing mode/size/60 fps restarts the video being compressed.
   - Stall watchdog: 45 s without progress, 3 min once at ≥98%.
-  - Finished videos persist across app restarts (`squeeze.kept` in localStorage + OPFS files) until removed with × or Clear. On open, an unlisted file that is a complete MP4 (box chain ends with `moov`) is recovered (name/size from History); incomplete leftovers are deleted. Playback results held in memory (no createWritable) are written to OPFS via the worker ('store').
+  - Finished videos persist across app restarts (`squeeze.kept` in localStorage + OPFS files) until removed with × or Clear. On open, an unlisted file that is a complete MP4 (box chain ends with `moov`) is recovered (name/size from History); incomplete leftovers are deleted. Playback output streams to OPFS: createWritable where available, else chunks posted to a worker that writes with a sync access handle ('w-open/w-write/w-close'); 'store' copies an in-memory result as a last resort. iPhone can reload the page under memory pressure (looks like videos vanishing at 100%); queued inputs can't survive that, finished outputs do.
 - Parked branches: `claude/background-mode`, `claude/resume-pieces-wip`.
 
 ## Known iPhone limits
@@ -23,5 +23,5 @@ No work while locked/backgrounded. The Photos picker copies each video before th
 - Offered, not done: auto-reload when an update breaks an open app (old lazy chunks 404 after deploy).
 
 ## Testing
-Aids: `?playback` forces the fallback, `?seekonly` seeks every frame, `?oldplay` uses the old play-and-pause path, `?nocheck` turns off the stale-frame check, `?memout` keeps the fallback's result in memory.
+Aids: `?playback` forces the fallback, `?seekonly` seeks every frame, `?oldplay` uses the old play-and-pause path, `?nocheck` turns off the stale-frame check, `?memout` keeps the fallback's result in memory, `?workerout` forces the worker disk writer.
 Frame accuracy: make a clip with each frame's number as a binary barcode (ffmpeg `geq`), run it through the app with Playwright, read the barcodes back from the output.

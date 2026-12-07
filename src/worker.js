@@ -39,8 +39,39 @@ import { pickSettings, estimateBytes } from './sizing.js';
 
 let current = null; // { id, conversion, canceled, paused, pauseCtl, resume }
 
+// Disk writer for the playback fallback (the main thread on iPhone Safari
+// can't write files itself): chunks arrive in order and go straight to disk.
+const writers = new Map(); // outName -> Promise<SyncAccessHandle>
+async function writerMessage(msg) {
+  if (msg.type === 'w-open') {
+    writers.set(msg.outName, (async () => {
+      const dir = await navigator.storage.getDirectory();
+      const access = await (await dir.getFileHandle(msg.outName, { create: true })).createSyncAccessHandle();
+      access.truncate(0);
+      return access;
+    })());
+    writers.get(msg.outName).catch((err) => post({ type: 'w-error', outName: msg.outName, message: String(err?.message || err) }));
+    return;
+  }
+  const p = writers.get(msg.outName);
+  if (!p) return;
+  try {
+    const access = await p;
+    if (msg.type === 'w-write') access.write(new Uint8Array(msg.data), { at: msg.at });
+    else {
+      writers.delete(msg.outName);
+      access.flush();
+      access.close();
+      if (msg.type === 'w-close') post({ type: 'w-closed', outName: msg.outName });
+    }
+  } catch (err) {
+    post({ type: 'w-error', outName: msg.outName, message: String(err?.message || err) });
+  }
+}
+
 self.onmessage = async (e) => {
   const msg = e.data;
+  if (msg.type?.startsWith('w-')) { await writerMessage(msg); return; }
   if (msg.type === 'compress') {
     await compress(msg.id, msg.file, msg.outName, msg.settings);
   } else if (msg.type === 'probe') {
