@@ -56,9 +56,9 @@ let seq = 0;
 
 const settings = Object.assign(
   { mode: 'auto', targetMB: 50, sound: true, fps60: false },
-  JSON.parse(localStorage.getItem('squeeze.settings') || '{}'),
+  (() => { try { return JSON.parse(localStorage.getItem('squeeze.settings') || '{}') || {}; } catch { return {}; } })(),
 );
-const saveSettings = () => localStorage.setItem('squeeze.settings', JSON.stringify(settings));
+const saveSettings = () => { try { localStorage.setItem('squeeze.settings', JSON.stringify(settings)); } catch {} };
 
 // Lighter encoder settings after the hardware encoder failed on a video.
 const ENCODER_LEVELS = [{}, { forceCodec: 'avc' }, { forceCodec: 'avc', maxShort: 720 }];
