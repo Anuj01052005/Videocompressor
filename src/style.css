@@ -141,3 +141,12 @@ body {
 .preview-slot:empty { display: none; }
 .preview-slot { margin-top: 10px; }
 .preview-slot video.preview { display: block; width: 100%; max-height: 160px; object-fit: contain; background: #000; border-radius: 10px; }
+
+/* Video used by the ProRes path: floats in a corner so it's always on screen
+   (iPhone stops updating videos that are scrolled out of view). */
+.preview-float {
+  position: fixed; right: calc(10px + env(safe-area-inset-right)); bottom: calc(10px + env(safe-area-inset-bottom));
+  width: 112px; height: 112px; object-fit: contain; background: #000; border-radius: 10px;
+  border: 1px solid var(--line); z-index: 21; pointer-events: none;
+}
+.sleep:not([hidden]) ~ .preview-float { opacity: .15; }

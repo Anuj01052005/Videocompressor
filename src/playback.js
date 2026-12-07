@@ -24,10 +24,11 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
   video.setAttribute('muted', '');
   video.preload = 'auto';
   // iPhone only draws (and so only hands us) frames of videos that are visible
-  // on screen, so the video is shown as a small preview in the video's card.
-  video.className = container ? 'preview' : 'frame-src';
+  // on screen. A preview inside the card can be scrolled away (and then frames
+  // go stale), so it floats in a corner of the screen, always in view.
+  video.className = 'preview-float';
   video.src = url;
-  (container || document.body).append(video);
+  document.body.append(video);
   // iPhone ignores preload: a video only loads once it's told to play.
   // Muted inline playback is always allowed, so start it, then rewind.
   video.play().catch(() => {});
@@ -138,8 +139,43 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
 
     // Encode one frame at an exact, evenly spaced timestamp. Waiting for the
     // encoder here means no frame is ever dropped or doubled.
-    const encodeFrame = async (k) => {
+    // Tiny copy of each frame, to notice when Safari hands us the previous
+    // picture again (it can report a seek as done before the new frame is ready).
+    const probeCanvas = new OffscreenCanvas(24, 24);
+    const pctx = probeCanvas.getContext('2d', { willReadFrequently: true });
+    let lastSig = null;
+    let staleFixed = 0, staleLeft = 0;
+    const signature = () => {
+      pctx.drawImage(canvas, 0, 0, 24, 24);
+      const d = pctx.getImageData(0, 0, 24, 24).data;
+      let h = 2166136261;
+      for (let i = 0; i < d.length; i += 4) h = Math.imul(h ^ (d[i] | (d[i + 1] << 8) | (d[i + 2] << 16)), 16777619);
+      return h >>> 0;
+    };
+    const nextPaint = (ms) => new Promise((r) => {
+      let done = false; const f = () => { if (!done) { done = true; r(); } };
+      if ('requestVideoFrameCallback' in video) video.requestVideoFrameCallback(f);
+      setTimeout(f, ms);
+    });
+    // Draw the current picture; in step mode, retry briefly if it's still the old one.
+    const drawFresh = async (checkStale) => {
       ctx.drawImage(video, 0, 0, s.outW, s.outH);
+      if (!checkStale) return;
+      let sig = signature();
+      if (sig === lastSig) {
+        for (const ms of [16, 33, 50, 100, 150]) {
+          await nextPaint(ms);
+          ctx.drawImage(video, 0, 0, s.outW, s.outH);
+          sig = signature();
+          if (sig !== lastSig) { staleFixed++; break; }
+        }
+        if (sig === lastSig) staleLeft++; // truly identical frames (a still scene)
+      }
+      lastSig = sig;
+    };
+
+    const encodeFrame = async (k, checkStale = false) => {
+      await drawFresh(checkStale);
       const sample = new VideoSample(canvas, { timestamp: k * frameDur, duration: frameDur });
       try { await videoSource.add(sample); } finally { sample.close(); }
       grabbed++;
@@ -169,8 +205,9 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
         while (control.paused || document.hidden) { await sleep(250); checkAbort(); }
         // Middle of the output frame: picks the right source frame at any fps.
         await seekTo(Math.min(m.duration - 0.001, (k + 0.5) * frameDur));
-        await encodeFrame(k);
+        await encodeFrame(k, true);
       }
+      console.info('[playback] frames', total, 'stale fixed', staleFixed, 'identical kept', staleLeft);
     } else {
       // Long-GOP video (H.264/HEVC that Safari's decoder rejected): play it and
       // capture frames, snapping each to the output frame grid.
