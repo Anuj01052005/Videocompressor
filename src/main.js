@@ -653,7 +653,8 @@ setInterval(() => {
   if (!job || isPaused() || document.hidden) return;
   if (Date.now() - lastVisibleAt < 5000) return;
   // Finishing a big file (audio, writing it out) can take a while with no progress to report.
-  const limit = job.progress >= 0.98 ? STALL_MS * 4 : STALL_MS;
+  // Slow mode (ProRes, 4K) waits up to 2.5 min for one slow frame on purpose.
+  const limit = job.progress >= 0.98 || job.usePlayback ? STALL_MS * 4 : STALL_MS;
   if (Date.now() - (job.lastActivity || 0) < limit) return;
   restartStalled(job);
 }, 5000);
