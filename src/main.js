@@ -66,7 +66,7 @@ function renderSettings() {
   for (const c of document.querySelectorAll('.chip')) c.classList.toggle('on', +c.dataset.mb === settings.targetMB);
   $('#opt-sound').checked = settings.sound;
   $('#opt-60').checked = settings.fps60;
-  $('#mode-auto-hint').innerHTML = `Best size for good quality: up to 1080p, ${settings.fps60 ? 'keeps 60' : '30'}&nbsp;fps.`;
+  $('#mode-auto-hint').innerHTML = `Best size for good quality: up to 1080p, ${settings.fps60 ? 'same frame rate as each original (60 stays 60, 30 stays 30)' : '30&nbsp;fps'}.`;
 }
 
 function settingsChanged() {
@@ -728,6 +728,9 @@ function render(job) {
     const out = job.info || (job.plan && !job.plan.tooSmall && !job.plan.keepOriginal ? job.plan : null);
     meta.push(`${m.width}×${m.height}` + (out && out.outW !== m.width ? ` → ${out.outW}×${out.outH}` : ''));
     if (m.duration) meta.push(fmtTime(m.duration));
+    // Frame rate is read from each video, so mixed 30/60 fps batches need no switching.
+    const inFps = Math.round(m.fps || 0), outFps = Math.round((job.info ? job.info.outFps : out?.fps) || 0);
+    if (inFps > 0) meta.push(`${inFps} fps` + (outFps > 0 && outFps !== inFps ? ` → ${outFps}` : ''));
   }
   el.querySelector('.meta').textContent = meta.join(' · ');
 
