@@ -28,3 +28,6 @@ No work while locked/backgrounded. The Photos picker copies each video before th
 ## Testing
 Aids: `?playback` forces the fallback, `?seekonly` seeks every frame, `?oldplay` uses the old play-and-pause path, `?nocheck` turns off the stale-frame check, `?memout` keeps the fallback's result in memory, `?workerout` forces the worker disk writer, `?badaudio` makes the fallback's audio fail once.
 Frame accuracy: make a clip with each frame's number as a binary barcode (ffmpeg `geq`), run it through the app with Playwright, read the barcodes back from the output.
+
+## Dec 7 note
+A frozen-picture guard (reopening the <video> when Safari's canvas picture stops updating) was tried and reverted: on iPhone it left a video stuck at 4% and may have caused "A problem repeatedly occurred" crashes. The freeze itself (IMG_5772: output froze after 0.8 s) is still open; it needs debugging on a real iPhone.
