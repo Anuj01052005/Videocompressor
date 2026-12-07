@@ -2,13 +2,26 @@
 
 On-device video compressor for iPhone (home-screen web app). Live at the repo's GitHub Pages site; push to `main` deploys (`.github/workflows/deploy.yml`).
 
-- `src/worker.js` – fast path: Mediabunny + WebCodecs hardware encode (HEVC, else H.264), output streamed to OPFS.
-- `src/playback.js` – fallback for ProRes / decoder failures: plays the file in a `<video>` (floating corner preview, must stay visible on iPhone), plays it and takes each frame as it's shown (requestVideoFrameCallback mediaTime says which frame it is), draws to a canvas and encodes. Each played frame is held until the next one arrives in order; a skipped frame (or the one before it, which may be the newer picture) is fetched by seeking, and playback slows (down to 0.25x) when frames keep getting skipped. Seeking every frame (now only `?seekonly`) was far slower on iPhone: a 709 MB ProRes 60 fps clip showed 29 min.
-- `src/sizing.js` – bitrate/resolution choice (Auto, Custom size, "Keep 60 fps"). Frame rate is read per video: with "Keep 60 fps" on, 60 stays 60 and 30 stays 30 (never upsampled); each row shows "60 fps" or "60 fps → 30".
-- Custom size: `minimumBytes` includes the 8% target safety margin (so "Use N MB" works). If a result is >3% over, it is redone up to twice (bitrate scaled by the miss; 2nd retry also one picture size smaller) and then kept with a note. Changing mode/size/60 fps restarts the video being compressed. PCM audio (ProRes) is counted and encoded as 160 kbps AAC.
+**Working with the user:** keep replies to ~5–6 short lines. Explain what will change and wait for "approve" before pushing to `main` (that makes it live). Test in headless Chromium before asking.
+
+## Files
+- `src/worker.js` – fast path: Mediabunny + WebCodecs hardware encode (HEVC, else H.264), output streamed to OPFS. PCM audio (ProRes) is turned into 160 kbps AAC and counted that way in size maths.
+- `src/playback.js` – fallback for ProRes / decoder failures, now used for every format: plays the file in a `<video>` (floating corner preview, must stay visible on iPhone) and takes each frame as it's shown (requestVideoFrameCallback mediaTime says which frame it is), draws to a canvas, encodes through a short queue. Each played frame is held until the next arrives in order; skipped frames (and the one before, which may be the newer picture) are fetched by seeking. Playback slows (down to 0.25x) on skips and speeds back up. Seeks wait 30 s, then retry twice with 60 s.
+- `src/sizing.js` – bitrate/resolution (Auto, Custom size, "Keep 60 fps"). Frame rate is per video: with Keep 60 on, 60 stays 60 and 30 stays 30. `minimumBytes` includes the 8% target safety margin so "Use N MB" works.
 - `src/main.js` – queue, pause/resume (auto-pause when iPhone hides the app), retries, encoder fallback ladder, history, sleep mode, sound.
-- Branches: `claude/background-mode` (parked background code), `claude/resume-pieces-wip` (parked).
+  - Custom size: >3% over target → redone up to twice (2nd time one picture size smaller), then kept with a note.
+  - Changing mode/size/60 fps restarts the video being compressed.
+  - Stall watchdog: 45 s without progress, 3 min once at ≥98%.
+  - Finished videos persist across app restarts (`squeeze.kept` in localStorage + OPFS files) until removed with × or Clear; other leftovers are deleted on open.
+- Parked branches: `claude/background-mode`, `claude/resume-pieces-wip`.
 
-Known iPhone limits: no work while locked/backgrounded; the Photos picker copies all selected videos before the app gets them (pick ~20–30 at a time).
+## Known iPhone limits
+No work while locked/backgrounded. The Photos picker copies each video before the app gets it; big files can fail silently in the picker (tell the user: Options → Current, download from iCloud first, or Save to Files then Choose File).
 
-Testing aids: `?playback` forces the fallback, `?step` forces the ProRes method on any video, `?nocheck` turns off the stale-frame check, `?seekonly` seeks every frame instead of playing.
+## Open items
+- Not yet confirmed on iPhone: speed/smoothness of the play-and-fill fallback, the 866 MB 4K ProRes retry, Custom size retries on Safari's encoder.
+- Offered, not done: auto-reload when an update breaks an open app (old lazy chunks 404 after deploy).
+
+## Testing
+Aids: `?playback` forces the fallback, `?seekonly` seeks every frame, `?oldplay` uses the old play-and-pause path, `?nocheck` turns off the stale-frame check.
+Frame accuracy: make a clip with each frame's number as a binary barcode (ffmpeg `geq`), run it through the app with Playwright, read the barcodes back from the output.
