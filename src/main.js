@@ -602,7 +602,9 @@ setInterval(() => {
   const job = running;
   if (!job || isPaused() || document.hidden) return;
   if (Date.now() - lastVisibleAt < 5000) return;
-  if (Date.now() - (job.lastActivity || 0) < STALL_MS) return;
+  // Finishing a big file (audio, writing it out) can take a while with no progress to report.
+  const limit = job.progress >= 0.98 ? STALL_MS * 4 : STALL_MS;
+  if (Date.now() - (job.lastActivity || 0) < limit) return;
   restartStalled(job);
 }, 5000);
 
