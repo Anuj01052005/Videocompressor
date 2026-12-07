@@ -719,7 +719,8 @@ async function saveJobs(doneJobs) {
       await navigator.share({ files });
       showToast(many ? `${files.length} videos saved ✓` : 'Video saved ✓',
         'Find it in your Photos app (or in Files, if you picked Save to Files).');
-      for (const j of doneJobs) { j.saved = true; render(j); keepJob(j); }
+      // Saved: free the phone's storage right away (it stays in History).
+      for (const j of doneJobs) removeJob(j);
       return;
     } catch (err) {
       if (err?.name === 'AbortError') return; // user closed the share sheet
@@ -733,6 +734,8 @@ async function saveJobs(doneJobs) {
     await new Promise((r) => setTimeout(r, 400));
   }
   for (const j of doneJobs) { j.saved = true; render(j); keepJob(j); }
+  // Downloads read the file a little later: free the storage after a minute.
+  setTimeout(() => { for (const j of doneJobs) if (jobs.has(j.id)) removeJob(j); }, 60_000);
   showToast(many ? `${files.length} videos downloaded ✓` : 'Video downloaded ✓', 'Check your Downloads.');
 }
 
