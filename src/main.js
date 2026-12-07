@@ -39,7 +39,7 @@ let seq = 0;
 // ---- Settings (remembered between visits) --------------------------------
 
 const settings = Object.assign(
-  { mode: 'auto', targetMB: 50, sound: true },
+  { mode: 'auto', targetMB: 50, sound: true, fps60: false },
   JSON.parse(localStorage.getItem('squeeze.settings') || '{}'),
 );
 const saveSettings = () => localStorage.setItem('squeeze.settings', JSON.stringify(settings));
@@ -48,7 +48,7 @@ const saveSettings = () => localStorage.setItem('squeeze.settings', JSON.stringi
 const ENCODER_LEVELS = [{}, { forceCodec: 'avc' }, { forceCodec: 'avc', maxShort: 720 }];
 
 function jobSettings(job) {
-  const safer = ENCODER_LEVELS[job.encLevel || 0];
+  const safer = { fps60: settings.fps60, ...ENCODER_LEVELS[job.encLevel || 0] };
   if (job.targetBytes) return { mode: 'target', targetBytes: job.targetBytes, scale: job.scale || 1, ...safer };
   return settings.mode === 'target'
     ? { mode: 'target', targetBytes: settings.targetMB * MB, scale: job.scale || 1, ...safer }
@@ -65,6 +65,8 @@ function renderSettings() {
   $('#target-mb').value = settings.targetMB;
   for (const c of document.querySelectorAll('.chip')) c.classList.toggle('on', +c.dataset.mb === settings.targetMB);
   $('#opt-sound').checked = settings.sound;
+  $('#opt-60').checked = settings.fps60;
+  $('#mode-auto-hint').innerHTML = `Best size for good quality: up to 1080p, ${settings.fps60 ? 'keeps 60' : '30'}&nbsp;fps.`;
 }
 
 function settingsChanged() {
@@ -93,6 +95,7 @@ $('#target-mb').addEventListener('change', (e) => {
 for (const c of document.querySelectorAll('.chip')) {
   c.addEventListener('click', () => { settings.targetMB = +c.dataset.mb; settingsChanged(); });
 }
+$('#opt-60').addEventListener('change', (e) => { settings.fps60 = e.target.checked; settingsChanged(); });
 $('#opt-sound').addEventListener('change', (e) => {
   settings.sound = e.target.checked;
   saveSettings();

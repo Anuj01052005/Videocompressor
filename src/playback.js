@@ -9,6 +9,7 @@
 // Audio is handled by Mediabunny (copied untouched when possible).
 
 import { pickSettings, estimateBytes } from './sizing.js';
+const NOCHECK = new URLSearchParams(location.search).has('nocheck'); // testing aid
 
 export async function compressViaPlayback({ file, outName, settings, meta, onInfo, onProgress, signal, control = {}, container = null }) {
   const {
@@ -53,11 +54,20 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     // Some browsers play only the sound of formats they can't show.
     if (!video.videoWidth || !video.videoHeight) throw new Error('Safari could play the sound but not the picture of this video.');
 
+    const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+    cleanup.push(() => input.dispose?.());
+    // The source's own frame rate (e.g. 59.94), to aim inside its frames.
+    let srcFps = meta?.fps;
+    if (!(srcFps > 0 && isFinite(srcFps))) {
+      try { srcFps = (await (await input.getPrimaryVideoTrack()).computePacketStats(120)).averagePacketRate; } catch {}
+    }
+    if (!(srcFps > 0 && isFinite(srcFps))) srcFps = 30;
+
     const m = {
       duration: meta?.duration || video.duration,
       width: video.videoWidth,
       height: video.videoHeight,
-      fps: meta?.fps || 30,
+      fps: srcFps,
       audioBitrate: meta?.audioBitrate ?? 192_000,
       size: file.size,
       codec: meta?.codec,
@@ -96,8 +106,6 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     output.addVideoTrack(videoSource, { frameRate: s.fps });
 
     // Audio: let a Conversion copy (or re-encode) it into the same output.
-    const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
-    cleanup.push(() => input.dispose?.());
     let audioConv = null;
     let sourceCodec = null;
     try {
@@ -129,6 +137,7 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     const canvas = new OffscreenCanvas(s.outW, s.outH);
     const ctx = canvas.getContext('2d');
     const frameDur = 1 / s.fps;
+    const srcFrameDur = 1 / srcFps;
     const total = Math.max(1, Math.floor(m.duration * s.fps));
     let grabbed = 0;
 
@@ -139,43 +148,58 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
 
     // Encode one frame at an exact, evenly spaced timestamp. Waiting for the
     // encoder here means no frame is ever dropped or doubled.
-    // Tiny copy of each frame, to notice when Safari hands us the previous
-    // picture again (it can report a seek as done before the new frame is ready).
-    const probeCanvas = new OffscreenCanvas(24, 24);
+    // Tiny grey copy of each frame, to notice when Safari hands us the previous
+    // picture again (it can report a seek as done before the new frame is ready,
+    // or settle on the frame before the one asked for).
+    const PW = 32, PH = 32;
+    const probeCanvas = new OffscreenCanvas(PW, PH);
     const pctx = probeCanvas.getContext('2d', { willReadFrequently: true });
-    let lastSig = null;
-    let staleFixed = 0, staleLeft = 0;
-    const signature = () => {
-      pctx.drawImage(canvas, 0, 0, 24, 24);
-      const d = pctx.getImageData(0, 0, 24, 24).data;
-      let h = 2166136261;
-      for (let i = 0; i < d.length; i += 4) h = Math.imul(h ^ (d[i] | (d[i + 1] << 8) | (d[i + 2] << 16)), 16777619);
-      return h >>> 0;
+    let prevGrey = null;
+    let motion = 0; // running average of frame-to-frame change
+    let staleFixed = 0, staleLeft = 0, failStreak = 0, skipChecksUntil = -1;
+    const grey = () => {
+      pctx.drawImage(canvas, 0, 0, PW, PH);
+      const d = pctx.getImageData(0, 0, PW, PH).data;
+      const g = new Float32Array(PW * PH);
+      for (let i = 0, j = 0; i < d.length; i += 4, j++) g[j] = d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11;
+      return g;
     };
+    const diff = (a, b) => { let t = 0; for (let i = 0; i < a.length; i++) t += Math.abs(a[i] - b[i]); return t / a.length; };
     const nextPaint = (ms) => new Promise((r) => {
       let done = false; const f = () => { if (!done) { done = true; r(); } };
       if ('requestVideoFrameCallback' in video) video.requestVideoFrameCallback(f);
       setTimeout(f, ms);
     });
-    // Draw the current picture; in step mode, retry briefly if it's still the old one.
-    const drawFresh = async (checkStale) => {
+    // Draw the current picture; in step mode, if it looks like the previous
+    // frame while the video is moving, wait and draw again, then nudge the seek.
+    const drawFresh = async (k, checkStale, reseek) => {
       ctx.drawImage(video, 0, 0, s.outW, s.outH);
-      if (!checkStale) return;
-      let sig = signature();
-      if (sig === lastSig) {
-        for (const ms of [16, 33, 50, 100, 150]) {
-          await nextPaint(ms);
-          ctx.drawImage(video, 0, 0, s.outW, s.outH);
-          sig = signature();
-          if (sig !== lastSig) { staleFixed++; break; }
+      if (!checkStale || NOCHECK) return;
+      let g = grey();
+      if (prevGrey) {
+        let d = diff(g, prevGrey);
+        const isStale = (x) => motion > 0.4 && x < motion * 0.25;
+        if (isStale(d) && k >= skipChecksUntil) {
+          const tries = [16, 33, 66, 'reseek', 33, 66];
+          for (const t of tries) {
+            if (t === 'reseek') await reseek(); else await nextPaint(t);
+            ctx.drawImage(video, 0, 0, s.outW, s.outH);
+            g = grey(); d = diff(g, prevGrey);
+            if (!isStale(d)) break;
+          }
+          if (isStale(d)) {
+            staleLeft++;
+            // A still moment (not a stale frame): stop checking for a bit.
+            if (++failStreak >= 4) { skipChecksUntil = k + 30; failStreak = 0; }
+          } else { staleFixed++; failStreak = 0; }
         }
-        if (sig === lastSig) staleLeft++; // truly identical frames (a still scene)
+        if (!isStale(d)) motion = motion ? motion * 0.85 + d * 0.15 : d;
       }
-      lastSig = sig;
+      prevGrey = g;
     };
 
-    const encodeFrame = async (k, checkStale = false) => {
-      await drawFresh(checkStale);
+    const encodeFrame = async (k, checkStale = false, reseek = null) => {
+      await drawFresh(k, checkStale, reseek);
       const sample = new VideoSample(canvas, { timestamp: k * frameDur, duration: frameDur });
       try { await videoSource.add(sample); } finally { sample.close(); }
       grabbed++;
@@ -189,25 +213,47 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
       || new URLSearchParams(location.search).has('step'); // testing aid
 
     if (stepMode) {
+      // Seek, and learn which frame is actually on screen: the browser reports
+      // the shown frame's own timestamp (mediaTime) when it paints it.
+      let rvfc = 'requestVideoFrameCallback' in video, rvfcMisses = 0;
       const seekTo = (t) => new Promise((resolve, reject) => {
+        let seeked = false, mt = null, done = false, grace = 0;
         const timeout = setTimeout(() => reject(new Error('Safari stopped responding while reading this video.')), 20000);
+        const finish = () => { if (done) return; done = true; clearTimeout(timeout); clearTimeout(grace); resolve(mt); };
+        if (rvfc) video.requestVideoFrameCallback((_now, md) => { mt = md.mediaTime; rvfcMisses = 0; if (seeked) finish(); });
         const onSeeked = () => {
           video.removeEventListener('seeked', onSeeked);
-          clearTimeout(timeout);
-          resolve(); // after 'seeked' the new frame is ready to draw
+          seeked = true;
+          if (!rvfc || mt !== null) return finish();
+          grace = setTimeout(() => { if (++rvfcMisses >= 5) rvfc = false; finish(); }, 150);
         };
         video.addEventListener('seeked', onSeeked);
         video.currentTime = t;
       });
+      let verified = 0, corrected = 0;
       video.pause();
       for (let k = 0; k < total; k++) {
         checkAbort();
         while (control.paused || document.hidden) { await sleep(250); checkAbort(); }
-        // Middle of the output frame: picks the right source frame at any fps.
-        await seekTo(Math.min(m.duration - 0.001, (k + 0.5) * frameDur));
-        await encodeFrame(k, true);
+        // Aim at the middle of the first source frame inside this output frame.
+        // (The middle of the output frame lands exactly between two source
+        // frames when going from 60 to 30 fps, and the browser then picks either.)
+        const t = Math.min(m.duration - 0.001, k * frameDur + 0.5 * Math.min(frameDur, srcFrameDur));
+        let mt = await seekTo(t);
+        // The right frame starts within one source frame before t.
+        const early = (x) => x < t - srcFrameDur - 0.002;
+        const late = (x) => x > t + 0.002;
+        for (let r = 0; r < 4 && mt !== null && (early(mt) || late(mt)); r++) {
+          const nudge = early(mt) ? 0.25 : -0.25;
+          mt = await seekTo(Math.max(0, Math.min(m.duration - 0.001, t + nudge * srcFrameDur * (r + 1))));
+          if (mt !== null && !early(mt) && !late(mt)) corrected++;
+        }
+        if (mt !== null) verified++;
+        // Without timestamps to go on, fall back to comparing pictures.
+        await encodeFrame(k, mt === null, () => seekTo(Math.min(m.duration - 0.001, t + 0.25 * srcFrameDur)));
       }
-      console.info('[playback] frames', total, 'stale fixed', staleFixed, 'identical kept', staleLeft);
+      console.info('[playback] verified', verified, 'corrected', corrected);
+      console.info('[playback] frames', total, 'stale fixed', staleFixed, 'kept as still', staleLeft);
     } else {
       // Long-GOP video (H.264/HEVC that Safari's decoder rejected): play it and
       // capture frames, snapping each to the output frame grid.

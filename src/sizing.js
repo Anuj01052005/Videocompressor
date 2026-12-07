@@ -29,7 +29,10 @@ export function minimumBytes(meta) {
 export function pickSettings(meta, settings) {
   const codec = settings?.forceCodec || meta.codec || 'avc';
   const maxShort = Math.min(1080, settings?.maxShort || 1080);
-  const outFps = meta.fps > 31 ? 30 : (meta.fps && isFinite(meta.fps) ? meta.fps : 30);
+  const srcFps = meta.fps && isFinite(meta.fps) ? meta.fps : 30;
+  const outFps = settings?.fps60 ? Math.min(srcFps, 60) : (srcFps > 31 ? 30 : srcFps);
+  // Twice the frames doesn't need twice the bits: consecutive frames are alike.
+  const rateFps = outFps > 31 ? outFps * 0.7 : outFps;
   const sourceBitrate = meta.duration > 0 ? (meta.size * 8) / meta.duration : Infinity;
 
   if (settings?.mode === 'target') {
@@ -41,13 +44,13 @@ export function pickSettings(meta, settings) {
     let box = null;
     for (const [shortMax, longMax] of [[1080, 1920], [720, 1280], [540, 960], [480, 854], [360, 640], [240, 426]].filter(([sm]) => sm <= maxShort)) {
       box = fitBox(meta.width, meta.height, shortMax, longMax);
-      if (videoBitrate / (box.outW * box.outH * outFps) >= MIN_BPP[codec]) break;
+      if (videoBitrate / (box.outW * box.outH * rateFps) >= MIN_BPP[codec]) break;
     }
     return { ...box, fps: outFps, bitrate: Math.round(videoBitrate), codec, bitrateMode: 'constant' };
   }
 
   const box = fitBox(meta.width, meta.height, maxShort, Math.round(maxShort * 16 / 9));
-  let bitrate = box.outW * box.outH * outFps * BPP[codec];
+  let bitrate = box.outW * box.outH * rateFps * BPP[codec];
   bitrate = Math.min(bitrate, sourceBitrate * 0.5);
   bitrate = Math.max(bitrate, 400_000);
   return { ...box, fps: outFps, bitrate: Math.round(bitrate), codec, bitrateMode: 'variable' };

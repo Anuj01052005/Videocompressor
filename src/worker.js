@@ -167,7 +167,7 @@ async function compress(id, file, outName, settings) {
       showWarnings: false,
       video: {
         width: s.resized ? s.outW : undefined,
-        frameRate: meta.fps > 31 ? s.fps : undefined, // 60 -> 30 fps halves the work
+        frameRate: meta.fps > s.fps + 1 ? s.fps : undefined, // 60 -> 30 fps halves the work
         codec,
         quality: new Quality({ bitrate: s.bitrate, bitrateMode: s.bitrateMode }),
         forceTranscode: true,
