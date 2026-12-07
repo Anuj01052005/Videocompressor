@@ -282,17 +282,10 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
 
     // Replace the player with a fresh one (same file), ready at time t.
     let rebuilds = 0;
-    // Each player of a big 4K video holds a lot of memory, and iPhone crashes
-    // the page when it runs out: open few of them, slowly, so the old one is
-    // released first.
-    let lastRebuild = 0;
     const freshPlayer = async (t) => {
-      if (rebuilds >= 30) throw new Error('Safari keeps freezing on this video. Try it on its own, or restart the phone.');
       rebuilds++;
       dropVideo(video);
       draws = 0; frozenPic = null;
-      await sleep(Math.max(1000, 4000 - (performance.now() - lastRebuild)));
-      lastRebuild = performance.now();
       video = makeVideo();
       await new Promise((resolve, reject) => {
         const to = setTimeout(() => reject(new Error('Safari took too long to reopen this video.')), 60000);
