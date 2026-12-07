@@ -11,6 +11,7 @@
 
 import { pickSettings, estimateBytes } from './sizing.js';
 import DiskWorker from './worker.js?worker';
+import { mediaUrl } from './mediaurl.js';
 
 // A stream that writes to a file on disk through a worker, for when this
 // browser can't write files from the page itself (iPhone Safari). Keeps the
@@ -54,7 +55,9 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     VideoSampleSource, VideoSample, Quality, canEncodeVideo, getFirstEncodableVideoCodec, canEncodeAudio,
   } = await import('mediabunny');
 
-  const url = URL.createObjectURL(file);
+  let media = await mediaUrl(file);
+  const url = media.url;
+  console.info('[playback] source', media.streamed ? 'streamed in pieces' : 'blob URL');
   const video = document.createElement('video');
   video.muted = true;
   video.playsInline = true;
@@ -73,10 +76,10 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
 
   const cleanup = [];
   let finalized = false; // until then, an error must shut the encoder down (or it stays alive and holds memory)
-  cleanup.push(() => { video.pause(); video.removeAttribute('src'); video.load(); video.remove(); URL.revokeObjectURL(url); });
+  cleanup.push(() => { video.pause(); video.removeAttribute('src'); video.load(); video.remove(); media.release(); });
 
   try {
-    await new Promise((resolve, reject) => {
+    const opened = (ms) => new Promise((resolve, reject) => {
       const ok = () => { if (video.videoWidth) resolve(); };
       video.addEventListener('loadeddata', () => resolve());
       video.addEventListener('playing', ok);
@@ -84,9 +87,23 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
       video.onerror = () => reject(new Error('Safari couldn’t play this video file.'));
       // Big files from Photos can take a while to open; nudge playback meanwhile.
       const nudge = setInterval(() => { if (video.paused && !document.hidden) video.play().catch(() => {}); }, 1000);
-      setTimeout(() => { clearInterval(nudge); reject(new Error('Safari took too long to open this video.')); }, 60000);
+      setTimeout(() => { clearInterval(nudge); reject(new Error('Safari took too long to open this video.')); }, ms);
       video.addEventListener('loadeddata', () => clearInterval(nudge));
     });
+    try {
+      await opened(media.streamed ? 25000 : 60000);
+    } catch (err) {
+      if (!media.streamed) throw err;
+      // Safari wouldn't play the streamed address: hand it the file directly.
+      console.warn('[playback] streaming failed, using the file directly:', err.message);
+      media.release();
+      const blob = URL.createObjectURL(file);
+      media = { streamed: false, release: () => URL.revokeObjectURL(blob) };
+      video.onerror = null;
+      video.src = blob;
+      video.play().catch(() => {});
+      await opened(60000);
+    }
     video.pause();
 
     // Some browsers play only the sound of formats they can't show.
@@ -210,6 +227,20 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     // Tiny grey copy of each frame, to notice when Safari hands us the previous
     // picture again (it can report a seek as done before the new frame is ready,
     // or settle on the frame before the one asked for).
+    // Testing aids: ?freeze makes the picture stop updating after 20 frames
+    // until the next seek (what Safari did); ?freezehard never recovers.
+    const qs = new URLSearchParams(location.search);
+    const FREEZE = qs.has('freeze') || qs.has('freezehard'), HARD = qs.has('freezehard');
+    let draws = 0, frozenPic = null;
+    if (FREEZE && !HARD) video.addEventListener('seeked', () => { frozenPic = null; draws = 0; });
+    const drawVideo = () => {
+      if (FREEZE && ++draws > 20) {
+        if (!frozenPic) { frozenPic = new OffscreenCanvas(s.outW, s.outH); frozenPic.getContext('2d').drawImage(video, 0, 0, s.outW, s.outH); }
+        ctx.drawImage(frozenPic, 0, 0);
+        return;
+      }
+      ctx.drawImage(video, 0, 0, s.outW, s.outH);
+    };
     const PW = 32, PH = 32;
     const probeCanvas = new OffscreenCanvas(PW, PH);
     const pctx = probeCanvas.getContext('2d', { willReadFrequently: true });
@@ -224,6 +255,11 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
       return g;
     };
     const diff = (a, b) => { let t = 0; for (let i = 0; i < a.length; i++) t += Math.abs(a[i] - b[i]); return t / a.length; };
+    // Frozen picture: exactly the same image as a different earlier source
+    // frame. Real camera video never repeats a picture exactly, so this means
+    // Safari stopped handing over new pictures. Such frames are never kept.
+    let lastPic = null, lastSrc = -1, stillRun = 0, unfrozen = 0;
+    const isFrozen = (g, src) => !NOCHECK && lastPic && src !== lastSrc && diff(g, lastPic) < 0.02;
     const nextPaint = (ms) => new Promise((r) => {
       let done = false; const f = () => { if (!done) { done = true; r(); } };
       if ('requestVideoFrameCallback' in video) video.requestVideoFrameCallback(f);
@@ -232,7 +268,7 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     // Draw the current picture; in step mode, if it looks like the previous
     // frame while the video is moving, wait and draw again, then nudge the seek.
     const drawFresh = async (k, checkStale, reseek) => {
-      ctx.drawImage(video, 0, 0, s.outW, s.outH);
+      drawVideo();
       if (!checkStale || NOCHECK) return;
       let g = grey();
       if (prevGrey) {
@@ -242,7 +278,7 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
           const tries = [16, 33, 66, 'reseek', 33, 66];
           for (const t of tries) {
             if (t === 'reseek') await reseek(); else await nextPaint(t);
-            ctx.drawImage(video, 0, 0, s.outW, s.outH);
+            drawVideo();
             g = grey(); d = diff(g, prevGrey);
             if (!isStale(d)) break;
           }
@@ -336,6 +372,31 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
         if (mt !== null) verified++;
         // Without timestamps to go on, fall back to comparing pictures.
         await drawFresh(k, mt === null, () => seekTo(Math.min(m.duration - 0.001, t + 0.25 * srcFrameDur)));
+        const src = Math.floor(t * srcFps + 1e-6);
+        let g = grey();
+        if (isFrozen(g, src)) {
+          // Jolt the player: seek to a neighbouring frame and back, waiting a
+          // little longer each time, and briefly play.
+          for (let i = 0; i < 4 && isFrozen(g, src); i++) {
+            checkAbort();
+            const away = k > 0 ? t - srcFrameDur : Math.min(m.duration - 0.001, t + srcFrameDur);
+            await seekTo(away);
+            if (i >= 2) { video.play().catch(() => {}); await sleep(250); video.pause(); }
+            await seekTo(t);
+            await nextPaint(100 * (i + 1));
+            drawVideo();
+            g = grey();
+          }
+          if (isFrozen(g, src)) {
+            // Still the same picture. A real still moment is possible for a
+            // short while; much longer means Safari is stuck: stop rather than
+            // save a frozen video.
+            if (++stillRun > 25) {
+              throw Object.assign(new Error('Safari stopped showing new pictures of this video, so it was stopped instead of saving a frozen video.'), { frozen: true });
+            }
+          } else { stillRun = 0; unfrozen++; }
+        } else stillRun = 0;
+        lastPic = g; lastSrc = src;
         submit(k);
         bySeek++;
         await drain(4);
@@ -390,11 +451,14 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
               // The player already moved on: the picture drawn now could be
               // the next frame, not this one.
               if (video.currentTime > mt + srcFrameDur - tol) return stop('gap');
-              ctx.drawImage(video, 0, 0, s.outW, s.outH);
+              drawVideo();
+              const g = grey();
+              const src = Math.round(mt * srcFps);
+              if (isFrozen(g, src)) return stop('gap'); // fetched (and checked) by seeking
+              lastPic = g; lastSrc = src;
               // Same picture as last time while things are moving: Safari
               // handed over the old frame. Fetch this one by seeking.
               if (!NOCHECK && next >= skipChecksUntil) {
-                const g = grey();
                 if (prevGrey) {
                   const d = diff(g, prevGrey);
                   if (motion > 0.4 && d < motion * 0.25) return stop('gap');
@@ -430,7 +494,7 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
         }
       }
       await drain(0);
-      console.info('[playback] frames', total, 'played', byPlay, 'seeked', bySeek, 'gaps', gaps, 'final rate', rate);
+      console.info('[playback] unfrozen', unfrozen, 'frames', total, 'played', byPlay, 'seeked', bySeek, 'gaps', gaps, 'final rate', rate);
       console.info('[playback] verified', verified, 'corrected', corrected, 'stale fixed', staleFixed, 'kept as still', staleLeft);
     } else {
       // Long-GOP video (H.264/HEVC that Safari's decoder rejected): play it and

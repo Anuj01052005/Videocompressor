@@ -556,6 +556,12 @@ async function runPlayback(job) {
       job.audioLevel = (job.audioLevel || 0) + 1;
       job.note = 'Retrying with simpler audio…';
       runPlayback(job);
+    } else if (err?.frozen && !job.frozenRetried) {
+      // Safari's player got stuck on one picture: start over once with a fresh player.
+      console.warn(err.message);
+      job.frozenRetried = true;
+      job.note = 'Retrying…';
+      runPlayback(job);
     } else if (/AccessHandle|InvalidStateError|write the video/i.test(String(err?.message || err)) && !job.storageRetried) {
       // Writing the result to disk broke off: start this video again once, into a new file.
       console.warn(err?.message || err);
@@ -806,7 +812,7 @@ function render(job) {
     job.el.querySelector('.retry').addEventListener('click', () => {
       Object.assign(job, {
         status: 'queued', error: null, info: null, progress: 0, attempts: 0,
-        fastRetries: 0, storageRetried: false, triedPlayback: false, usePlayback: false, interrupted: false, note: null, encLevel: 0,
+        fastRetries: 0, storageRetried: false, frozenRetried: false, triedPlayback: false, usePlayback: false, interrupted: false, note: null, encLevel: 0,
       });
       resetSizeFix(job);
       queue.push(job);
