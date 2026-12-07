@@ -22,7 +22,19 @@ import {
   Quality,
   getFirstEncodableVideoCodec,
   canEncodeVideo,
+  canEncodeAudio,
 } from 'mediabunny';
+
+// Raw (PCM) audio, as in ProRes clips, can be half the file. It's turned into
+// AAC at this bitrate when the device can, so size maths use this, not PCM's.
+const PCM_TO_AAC = 160_000;
+async function pcmToAac(track) {
+  if (!track || !/^pcm/.test(await track.getCodec() || '')) return null;
+  const ch = (await track.getNumberOfChannels?.()) ?? 2;
+  const sr = (await track.getSampleRate?.()) ?? 48000;
+  const ok = await canEncodeAudio('aac', { numberOfChannels: ch, sampleRate: sr, bitrate: PCM_TO_AAC }).catch(() => false);
+  return ok ? { codec: 'aac', quality: new Quality({ bitrate: PCM_TO_AAC }) } : null;
+}
 import { pickSettings, estimateBytes } from './sizing.js';
 
 let current = null; // { id, conversion, canceled, paused, pauseCtl, resume }
@@ -78,6 +90,7 @@ async function probe(input, file) {
     try { audioBitrate = (await audio.computePacketStats(200)).averageBitrate || 0; } catch {}
     if (!isFinite(audioBitrate)) audioBitrate = 0;
     if (!audioBitrate) audioBitrate = 192_000; // safe guess for phone audio
+    try { if (await pcmToAac(audio)) audioBitrate = PCM_TO_AAC; } catch {}
   }
   // Codec we'll encode with: HEVC (what iPhones record in, ~40% smaller at the
   // same quality) when the device can encode it, otherwise H.264.
@@ -178,7 +191,7 @@ async function compress(id, file, outName, settings) {
       // Audio is copied untouched when the MP4 can hold it (iPhone AAC can);
       // otherwise it is re-encoded with whatever codec this device supports.
       // (No bitrate here: setting one would force a re-encode.)
-      audio: {},
+      audio: (await pcmToAac(await input.getPrimaryAudioTrack()).catch(() => null)) || {},
     });
     current.conversion = conversion;
 
