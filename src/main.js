@@ -44,12 +44,18 @@ const settings = Object.assign(
 );
 const saveSettings = () => localStorage.setItem('squeeze.settings', JSON.stringify(settings));
 
+// Lighter encoder settings after the hardware encoder failed on a video.
+const ENCODER_LEVELS = [{}, { forceCodec: 'avc' }, { forceCodec: 'avc', maxShort: 720 }];
+
 function jobSettings(job) {
-  if (job.targetBytes) return { mode: 'target', targetBytes: job.targetBytes, scale: job.scale || 1 };
+  const safer = ENCODER_LEVELS[job.encLevel || 0];
+  if (job.targetBytes) return { mode: 'target', targetBytes: job.targetBytes, scale: job.scale || 1, ...safer };
   return settings.mode === 'target'
-    ? { mode: 'target', targetBytes: settings.targetMB * MB, scale: job.scale || 1 }
-    : { mode: 'auto' };
+    ? { mode: 'target', targetBytes: settings.targetMB * MB, scale: job.scale || 1, ...safer }
+    : { mode: 'auto', ...safer };
 }
+
+const isEncoderError = (msg) => /encod|compression session/i.test(String(msg || '')) && !/decod/i.test(String(msg || ''));
 
 function renderSettings() {
   $('#mode-auto').classList.toggle('on', settings.mode === 'auto');
@@ -374,12 +380,28 @@ function onWorkerMessage(e) {
       break;
     case 'error':
       if (wasInterrupted(job)) failOrRetry(job, m.message);
+      else if (isEncoderError(m.message) && (job.encLevel || 0) < ENCODER_LEVELS.length - 1) retrySaferEncoder(job, m.message);
       else if (/prores/i.test(m.message) && !job.triedPlayback) runPlayback(job);
       else if ((job.fastRetries || 0) < 2) retryFast(job, m.message);
       else if (!job.triedPlayback) runPlayback(job);
       else failOrRetry(job, m.message);
       break;
   }
+}
+
+// The hardware encoder gave up on this video (heavy 4K ProRes, other apps
+// using the video hardware, …): try again with H.264, then H.264 at 720p.
+function retrySaferEncoder(job, message) {
+  console.warn('Encoder failed, retrying lighter:', message);
+  job.encLevel = (job.encLevel || 0) + 1;
+  if (worker) { worker.terminate(); worker = null; }
+  if (running === job) running = null;
+  job.status = 'queued';
+  job.info = null;
+  job.note = 'Retrying with lighter settings…';
+  queue.unshift(job);
+  render(job);
+  setTimeout(pump, 1000);
 }
 
 // Safari's decoder sometimes fails to start (busy hardware, just after another
@@ -444,6 +466,7 @@ async function runPlayback(job) {
     console.error(err);
     if (job.stalled || job.removed || job.attempt !== attempt) return; // a newer attempt or removed
     if (err?.canceled) finish(job, { status: 'canceled' });
+    else if (isEncoderError(err?.message || err) && (job.encLevel || 0) < ENCODER_LEVELS.length - 1) retrySaferEncoder(job, String(err?.message || err));
     else if (wasInterrupted(job)) failOrRetry(job, String(err?.message || err));
     else finish(job, { status: 'error', error: String(err?.message || err) });
   }
@@ -676,7 +699,7 @@ function render(job) {
     job.el.querySelector('.retry').addEventListener('click', () => {
       Object.assign(job, {
         status: 'queued', error: null, info: null, progress: 0, attempts: 0,
-        fastRetries: 0, triedPlayback: false, usePlayback: false, interrupted: false, note: null,
+        fastRetries: 0, triedPlayback: false, usePlayback: false, interrupted: false, note: null, encLevel: 0,
       });
       queue.push(job);
       render(job);

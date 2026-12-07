@@ -24,8 +24,11 @@ export function minimumBytes(meta) {
 
 // mode 'auto'  : balanced quality, capped at 1080p / 30 fps.
 // mode 'target': hit settings.targetBytes, lowering resolution if needed.
+// settings.forceCodec / settings.maxShort are used when the hardware encoder
+// failed: a lighter codec and a smaller picture.
 export function pickSettings(meta, settings) {
-  const codec = meta.codec || 'avc';
+  const codec = settings?.forceCodec || meta.codec || 'avc';
+  const maxShort = Math.min(1080, settings?.maxShort || 1080);
   const outFps = meta.fps > 31 ? 30 : (meta.fps && isFinite(meta.fps) ? meta.fps : 30);
   const sourceBitrate = meta.duration > 0 ? (meta.size * 8) / meta.duration : Infinity;
 
@@ -36,14 +39,14 @@ export function pickSettings(meta, settings) {
     if (videoBitrate < MIN_VIDEO_BITRATE) return { tooSmall: true, minBytes: minimumBytes(meta) };
     // Largest standard size that still gets enough bits per pixel.
     let box = null;
-    for (const [shortMax, longMax] of [[1080, 1920], [720, 1280], [540, 960], [480, 854], [360, 640], [240, 426]]) {
+    for (const [shortMax, longMax] of [[1080, 1920], [720, 1280], [540, 960], [480, 854], [360, 640], [240, 426]].filter(([sm]) => sm <= maxShort)) {
       box = fitBox(meta.width, meta.height, shortMax, longMax);
       if (videoBitrate / (box.outW * box.outH * outFps) >= MIN_BPP[codec]) break;
     }
     return { ...box, fps: outFps, bitrate: Math.round(videoBitrate), codec, bitrateMode: 'constant' };
   }
 
-  const box = fitBox(meta.width, meta.height, 1080, 1920);
+  const box = fitBox(meta.width, meta.height, maxShort, Math.round(maxShort * 16 / 9));
   let bitrate = box.outW * box.outH * outFps * BPP[codec];
   bitrate = Math.min(bitrate, sourceBitrate * 0.5);
   bitrate = Math.max(bitrate, 400_000);
