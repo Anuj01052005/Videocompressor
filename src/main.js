@@ -109,7 +109,8 @@ function restartRunning() {
   job.abort?.abort();
   if (worker) { worker.terminate(); worker = null; }
   running = null;
-  setTimeout(() => deleteOutputHere(job.outName), 500); // after the worker lets go of it
+  const oldName = job.outName;
+  setTimeout(() => deleteOutputHere(oldName), 500); // after the worker lets go of it
   Object.assign(job, { status: 'queued', progress: 0, info: null, note: null, attempts: 0 });
   queue.unshift(job);
 }
@@ -371,6 +372,7 @@ function pump() {
   job.stalled = false;
   job.choices = choiceKey(job.targetBytes);
   if (job.usePlayback || FORCE_PLAYBACK) { runPlayback(job); return; }
+  newOutName(job);
   getWorker().postMessage({ type: 'compress', id: job.id, file: job.file, outName: job.outName, settings: jobSettings(job) });
 }
 
@@ -484,12 +486,21 @@ function retryFast(job, message) {
   setTimeout(pump, 1500);
 }
 
+// Every attempt writes its own file: deleting an earlier attempt's file (which
+// happens a moment later, in the background) must never hit the one being
+// written now ("AccessHandle is closed").
+function newOutName(job) {
+  job.tries = (job.tries || 0) + 1;
+  job.outName = `${job.id}-${job.tries}-${baseName(job.file.name)}-compressed.mp4`;
+}
+
 // Slow but sure path for ProRes and decoder failures (see playback.js).
 async function runPlayback(job) {
   job.triedPlayback = true;
   job.usePlayback = true;
   job.wasHidden = document.hidden;
   worker?.postMessage({ type: 'delete', outName: job.outName });
+  newOutName(job);
   running = job;
   job.status = 'working';
   job.progress = 0;
@@ -544,6 +555,12 @@ async function runPlayback(job) {
       console.warn(err.message);
       job.audioLevel = (job.audioLevel || 0) + 1;
       job.note = 'Retrying with simpler audio…';
+      runPlayback(job);
+    } else if (/AccessHandle|InvalidStateError|write the video/i.test(String(err?.message || err)) && !job.storageRetried) {
+      // Writing the result to disk broke off: start this video again once, into a new file.
+      console.warn(err?.message || err);
+      job.storageRetried = true;
+      job.note = 'Retrying…';
       runPlayback(job);
     } else if (isEncoderError(err?.message || err) && (job.encLevel || 0) < ENCODER_LEVELS.length - 1) retrySaferEncoder(job, String(err?.message || err));
     else if (wasInterrupted(job)) failOrRetry(job, String(err?.message || err));
@@ -785,7 +802,7 @@ function render(job) {
     job.el.querySelector('.retry').addEventListener('click', () => {
       Object.assign(job, {
         status: 'queued', error: null, info: null, progress: 0, attempts: 0,
-        fastRetries: 0, triedPlayback: false, usePlayback: false, interrupted: false, note: null, encLevel: 0,
+        fastRetries: 0, storageRetried: false, triedPlayback: false, usePlayback: false, interrupted: false, note: null, encLevel: 0,
       });
       resetSizeFix(job);
       queue.push(job);
@@ -1049,7 +1066,7 @@ navigator.storage?.persist?.().catch(() => {}); // ask the browser not to clear 
       let result = null;
       try { result = await handle.getFile(); } catch {}
       if (result && result.size > 0 && await isCompleteMp4(result).catch(() => false)) {
-        const base = name.replace(/^j[^-]*-/, '').replace(/-compressed\.mp4$/, '');
+        const base = name.replace(/^j[^-]*-(\d+-)?/, '').replace(/-compressed\.mp4$/, '');
         const h = hist.find((e) => e.after === result.size && e.name.startsWith(base)) || hist.find((e) => e.after === result.size);
         const job = {
           id: `r${Date.now().toString(36)}${++seq}`, file: { name: h?.name || `${base}.mov`, size: h?.before || result.size },
