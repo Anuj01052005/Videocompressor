@@ -69,7 +69,7 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
       width: video.videoWidth,
       height: video.videoHeight,
       fps: srcFps,
-      audioBitrate: meta?.audioBitrate ?? 192_000,
+      audioBitrate: meta?.audioBitrate ?? 192_000, // PCM already counted as AAC by the worker's probe
       size: file.size,
       codec: meta?.codec,
     };

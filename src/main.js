@@ -1,6 +1,6 @@
 import './style.css';
 import CompressWorker from './worker.js?worker';
-import { pickSettings, estimateBytes } from './sizing.js';
+import { pickSettings, estimateBytes, SIZE_STEPS } from './sizing.js';
 import { startScreenOn, stopScreenOn } from './background.js';
 import * as history from './history.js';
 import { compressViaPlayback } from './playback.js';
@@ -48,7 +48,10 @@ const saveSettings = () => localStorage.setItem('squeeze.settings', JSON.stringi
 const ENCODER_LEVELS = [{}, { forceCodec: 'avc' }, { forceCodec: 'avc', maxShort: 720 }];
 
 function jobSettings(job) {
-  const safer = { fps60: settings.fps60, ...ENCODER_LEVELS[job.encLevel || 0] };
+  const level = ENCODER_LEVELS[job.encLevel || 0];
+  // job.sizeMaxShort: a smaller picture, when the encoder wouldn't come down to the custom size.
+  const maxShort = Math.min(level.maxShort || 1080, job.sizeMaxShort || 1080);
+  const safer = { fps60: settings.fps60, ...level, maxShort };
   if (job.targetBytes) return { mode: 'target', targetBytes: job.targetBytes, scale: job.scale || 1, ...safer };
   return settings.mode === 'target'
     ? { mode: 'target', targetBytes: settings.targetMB * MB, scale: job.scale || 1, ...safer }
@@ -69,15 +72,47 @@ function renderSettings() {
   $('#mode-auto-hint').innerHTML = `Best size for good quality: up to 1080p, ${settings.fps60 ? 'same frame rate as each original (60 stays 60, 30 stays 30)' : '30&nbsp;fps'}.`;
 }
 
+// Forget earlier attempts to hit the custom size (it changed, or starting over).
+function resetSizeFix(job) {
+  job.scale = 1;
+  job.corrections = 0;
+  job.sizeMaxShort = null;
+}
+
+// The choices that decide a video's result (mode, size, 60 fps), to notice
+// when they change under a video that's already being compressed.
+const choiceKey = (targetBytes) => JSON.stringify([
+  settings.fps60,
+  targetBytes || (settings.mode === 'target' ? settings.targetMB * MB : 'auto'),
+]);
+
+// Start the running video over (with the current settings).
+function restartRunning() {
+  const job = running;
+  job.attempt = {}; // whatever the old attempt still reports is ignored
+  job.abort?.abort();
+  if (worker) { worker.terminate(); worker = null; }
+  running = null;
+  setTimeout(() => deleteOutputHere(job.outName), 500); // after the worker lets go of it
+  Object.assign(job, { status: 'queued', progress: 0, info: null, note: null, attempts: 0 });
+  queue.unshift(job);
+}
+
 function settingsChanged() {
   saveSettings();
   renderSettings();
+  // A video being compressed with the old choices starts over with the new
+  // ones (otherwise e.g. picking 50 MB mid-way still gives the old size).
+  if (running?.status === 'working' && running.choices !== choiceKey(null)) {
+    running.targetBytes = null;
+    resetSizeFix(running);
+    restartRunning();
+  }
   // Re-plan everything that hasn't started yet.
   for (const job of jobs.values()) {
     if (job.status === 'queued' || job.status === 'blocked') {
       job.targetBytes = null;
-      job.scale = 1;
-      job.corrected = false;
+      resetSizeFix(job);
       plan(job);
       render(job);
     }
@@ -309,7 +344,7 @@ function pump() {
   job.interrupted = false;
   job.attempts++;
   job.lastActivity = Date.now();
-  if (!job.corrected) job.note = null;
+  if (!job.corrections) job.note = null;
   render(job);
   keepOpen.hidden = false;
   keepOpen.textContent = IS_IOS
@@ -317,6 +352,7 @@ function pump() {
     : 'You can switch tabs while it works.';
   requestWakeLock();
   job.stalled = false;
+  job.choices = choiceKey(job.targetBytes);
   if (job.usePlayback || FORCE_PLAYBACK) { runPlayback(job); return; }
   getWorker().postMessage({ type: 'compress', id: job.id, file: job.file, outName: job.outName, settings: jobSettings(job) });
 }
@@ -352,22 +388,32 @@ function onWorkerMessage(e) {
         // Already efficiently compressed: hand back the original, untouched.
         worker?.postMessage({ type: 'delete', outName: job.outName });
         finish(job, { status: 'done', result: job.file, note: 'Already well compressed. Kept the original.' }, true);
-      } else if (overTarget(job, out) && !job.corrected) {
-        // Came out noticeably over the custom size: re-encode once, slightly lower.
+      } else if (overTarget(job, out) && (job.corrections || 0) < 2) {
+        // Came out noticeably over the custom size: re-encode lower, by how much
+        // it missed. If the encoder still won't come down (it doesn't always
+        // follow the bitrate it's given), the second retry also uses a smaller
+        // picture, which always makes the file smaller.
         const target = jobSettings(job).targetBytes;
         worker?.postMessage({ type: 'delete', outName: job.outName });
-        job.corrected = true;
+        job.corrections = (job.corrections || 0) + 1;
         job.scale = (job.scale || 1) * (target / out.size) * 0.97;
+        if (job.corrections === 2 && job.info) {
+          const short = Math.min(job.info.outW, job.info.outH);
+          job.sizeMaxShort = SIZE_STEPS.find((n) => n < short - 1) || 240;
+        }
         job.status = 'queued';
-        job.note = `Came out at ${fmtBytes(out.size)}. Adjusting to fit ${fmtBytes(target)}…`;
+        job.note = `Came out at ${fmtBytes(out.size)}. Making it smaller to fit ${fmtBytes(target)}…`;
         running = null;
         queue.unshift(job);
         render(job);
         pump();
       } else {
+        const notes = [];
+        if (overTarget(job, out)) notes.push(`Couldn’t get it down to ${fmtBytes(jobSettings(job).targetBytes)} on this device`);
+        if (m.droppedAudio) notes.push('Audio couldn’t be kept on this device.');
         finish(job, {
           status: 'done', result: out, elapsed: m.elapsed,
-          note: m.droppedAudio ? 'Audio couldn’t be kept on this device.' : null,
+          note: notes.join(' · ') || null,
         }, true);
       }
       break;
@@ -432,6 +478,7 @@ async function runPlayback(job) {
   job.progress = 0;
   job.note = null;
   job.started = performance.now();
+  job.choices = choiceKey(job.targetBytes);
   job.abort = new AbortController();
   const attempt = {}; // only the latest attempt may update this video
   job.attempt = attempt;
@@ -555,7 +602,9 @@ setInterval(() => {
   const job = running;
   if (!job || isPaused() || document.hidden) return;
   if (Date.now() - lastVisibleAt < 5000) return;
-  if (Date.now() - (job.lastActivity || 0) < STALL_MS) return;
+  // Finishing a big file (audio, writing it out) can take a while with no progress to report.
+  const limit = job.progress >= 0.98 ? STALL_MS * 4 : STALL_MS;
+  if (Date.now() - (job.lastActivity || 0) < limit) return;
   restartStalled(job);
 }, 5000);
 
@@ -704,6 +753,7 @@ function render(job) {
         status: 'queued', error: null, info: null, progress: 0, attempts: 0,
         fastRetries: 0, triedPlayback: false, usePlayback: false, interrupted: false, note: null, encLevel: 0,
       });
+      resetSizeFix(job);
       queue.push(job);
       render(job);
       updateSummary();
@@ -712,6 +762,7 @@ function render(job) {
     });
     job.el.querySelector('.use-min').addEventListener('click', () => {
       job.targetBytes = Math.ceil(job.plan.minBytes / MB) * MB;
+      resetSizeFix(job);
       plan(job);
       render(job);
       updateSummary();
