@@ -1067,7 +1067,36 @@ navigator.storage?.persist?.().catch(() => {}); // ask the browser not to clear 
   } catch {}
 })();
 
+// ---- Updates --------------------------------------------------------------
+// A home-screen app stays open for days, so it can be running an old version
+// long after an update. When a newer one is out and nothing is being
+// compressed, reload into it (finished videos are kept on disk).
+const myEntry = (document.querySelector('script[type="module"][src*="assets/index-"]')?.getAttribute('src') || '').split('/').pop();
+let checkingUpdate = false;
+async function checkForUpdate() {
+  if (!import.meta.env.PROD || !myEntry || checkingUpdate || document.hidden) return;
+  const busy = () => [...jobs.values()].some((j) => j.status === 'queued' || j.status === 'working');
+  if (busy()) return;
+  checkingUpdate = true;
+  try {
+    const html = await (await fetch(`./?check=${Date.now()}`, { cache: 'no-store' })).text();
+    const latest = (html.match(/assets\/(index-[\w-]+\.js)/) || [])[1];
+    if (latest && latest !== myEntry && !busy() && !document.hidden) {
+      // Don't reload over and over if something is off with the new version.
+      if (sessionStorage.getItem('squeeze.reloadedFor') === latest) return;
+      sessionStorage.setItem('squeeze.reloadedFor', latest);
+      location.reload();
+    }
+  } catch {} finally { checkingUpdate = false; }
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkForUpdate(); });
+window.addEventListener('pageshow', () => checkForUpdate());
+setInterval(checkForUpdate, 5 * 60_000);
+checkForUpdate();
+
 // Offline support, installable app, and notifications.
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
-  navigator.serviceWorker.register('./sw.js').catch(() => {});
+  navigator.serviceWorker.register('./sw.js').then((reg) => {
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
+  }).catch(() => {});
 }

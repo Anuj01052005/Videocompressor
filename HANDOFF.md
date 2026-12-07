@@ -23,7 +23,7 @@ No work while locked/backgrounded. The Photos picker copies each video before th
 ## Open items
 - User's report (Dec 7): first video of a batch (38 s, likely 4K ProRes) errors after 7–8 min; app restarted after video 2. Ask for the exact error text if it still happens.
 - Not yet confirmed on iPhone: speed/smoothness of the play-and-fill fallback, the 866 MB 4K ProRes retry, Custom size retries on Safari's encoder.
-- Offered, not done: auto-reload when an update breaks an open app (old lazy chunks 404 after deploy).
+- Updates: worker and lazy chunk have fixed names (`assets/worker.js`, `assets/src.js`) so an app left open across a deploy still works (hashed names 404'd → "The compressor crashed" on every video). Old hashed files from earlier versions are kept in `public/assets/`. The app reloads itself into a new version when it's idle (on return to the app, every 5 min). SW fetches with `no-cache` and falls back to its copy on 404.
 
 ## Testing
 Aids: `?playback` forces the fallback, `?seekonly` seeks every frame, `?oldplay` uses the old play-and-pause path, `?nocheck` turns off the stale-frame check, `?memout` keeps the fallback's result in memory, `?workerout` forces the worker disk writer, `?badaudio` makes the fallback's audio fail once.
