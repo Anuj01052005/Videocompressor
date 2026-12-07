@@ -10,7 +10,7 @@
 
 import { pickSettings, estimateBytes } from './sizing.js';
 
-export async function compressViaPlayback({ file, outName, settings, meta, onInfo, onProgress, signal, control = {} }) {
+export async function compressViaPlayback({ file, outName, settings, meta, onInfo, onProgress, signal, control = {}, container = null }) {
   const {
     Input, Output, Conversion, BlobSource, ALL_FORMATS, Mp4OutputFormat, StreamTarget, BufferTarget,
     VideoSampleSource, VideoSample, Quality, canEncodeVideo, getFirstEncodableVideoCodec,
@@ -23,9 +23,11 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
   video.setAttribute('playsinline', '');
   video.setAttribute('muted', '');
   video.preload = 'auto';
-  video.className = 'frame-src';
+  // iPhone only draws (and so only hands us) frames of videos that are visible
+  // on screen, so the video is shown as a small preview in the video's card.
+  video.className = container ? 'preview' : 'frame-src';
   video.src = url;
-  document.body.append(video);
+  (container || document.body).append(video);
   // iPhone ignores preload: a video only loads once it's told to play.
   // Muted inline playback is always allowed, so start it, then rewind.
   video.play().catch(() => {});
@@ -147,20 +149,23 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
         onProgress?.(Math.min(0.99, t / m.duration));
       };
 
+      // Frames arrive through requestVideoFrameCallback; a timer also grabs
+      // frames in case those callbacks stop (iPhone can throttle them).
+      let lastCallback = 0;
       if ('requestVideoFrameCallback' in video) {
         const onFrame = (_now, md) => {
+          lastCallback = performance.now();
           grab(md.mediaTime).catch((e) => { failed = e; reject(e); });
           if (!video.ended && !failed) video.requestVideoFrameCallback(onFrame);
         };
         video.requestVideoFrameCallback(onFrame);
-      } else {
-        const tick = () => {
-          if (video.ended || failed) return;
-          if (!busy) grab(video.currentTime).catch((e) => { failed = e; reject(e); });
-          requestAnimationFrame(tick);
-        };
-        requestAnimationFrame(tick);
       }
+      const timer = setInterval(() => {
+        if (video.ended || failed) { clearInterval(timer); return; }
+        if (video.paused || busy || performance.now() - lastCallback < 250) return;
+        grab(video.currentTime).catch((e) => { failed = e; reject(e); });
+      }, Math.max(15, 1000 / s.fps / 2));
+      cleanup.push(() => clearInterval(timer));
     });
 
     video.currentTime = 0;

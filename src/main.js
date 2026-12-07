@@ -438,6 +438,8 @@ async function runPlayback(job) {
   job.note = null;
   job.started = performance.now();
   job.abort = new AbortController();
+  const attempt = {}; // only the latest attempt may update this video
+  job.attempt = attempt;
   job.control = { paused: isPaused() };
   job.lastActivity = Date.now();
   job.stalled = false;
@@ -451,9 +453,10 @@ async function runPlayback(job) {
       meta: job.meta,
       signal: job.abort.signal,
       control: job.control,
-      onInfo: (info) => { job.info = info; job.lastActivity = Date.now(); render(job); },
+      container: job.el?.querySelector('.preview-slot'),
+      onInfo: (info) => { if (job.attempt !== attempt) return; job.info = info; job.lastActivity = Date.now(); render(job); },
       onProgress: (p) => {
-        if (job.stalled) return;
+        if (job.stalled || job.attempt !== attempt) return;
         job.lastActivity = Date.now();
         job.progress = p;
         job.elapsed = (performance.now() - job.started) / 1000;
@@ -462,7 +465,7 @@ async function runPlayback(job) {
         updateSleep();
       },
     });
-    if (job.stalled || job.removed) return;
+    if (job.stalled || job.removed || job.attempt !== attempt) return;
     if (res.tooSmall) {
       onWorkerMessage({ data: { type: 'too-small', id: job.id, minBytes: res.minBytes, meta: res.meta } });
     } else {
@@ -470,7 +473,7 @@ async function runPlayback(job) {
     }
   } catch (err) {
     console.error(err);
-    if (job.stalled || job.removed) return; // already restarted or removed
+    if (job.stalled || job.removed || job.attempt !== attempt) return; // a newer attempt or removed
     if (err?.canceled) finish(job, { status: 'canceled' });
     else if (wasInterrupted(job)) failOrRetry(job, String(err?.message || err));
     else finish(job, { status: 'error', error: String(err?.message || err) });
@@ -697,6 +700,7 @@ function render(job) {
         <button class="x" aria-label="Remove">✕</button>
       </div>
       <div class="meta"></div>
+      <div class="preview-slot"></div>
       <div class="bar"><span></span></div>
       <div class="row bottom">
         <div class="status"></div>
