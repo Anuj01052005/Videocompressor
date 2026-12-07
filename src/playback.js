@@ -55,25 +55,44 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
   } = await import('mediabunny');
 
   const url = URL.createObjectURL(file);
-  const video = document.createElement('video');
-  video.muted = true;
-  video.playsInline = true;
-  video.setAttribute('playsinline', '');
-  video.setAttribute('muted', '');
-  video.preload = 'auto';
-  // iPhone only draws (and so only hands us) frames of videos that are visible
-  // on screen. A preview inside the card can be scrolled away (and then frames
-  // go stale), so it floats in a corner of the screen, always in view.
-  video.className = 'preview-float';
-  video.src = url;
-  document.body.append(video);
-  // iPhone ignores preload: a video only loads once it's told to play.
-  // Muted inline playback is always allowed, so start it, then rewind.
-  video.play().catch(() => {});
+  const makeVideo = () => {
+    const v = document.createElement('video');
+    v.muted = true;
+    v.playsInline = true;
+    v.setAttribute('playsinline', '');
+    v.setAttribute('muted', '');
+    v.preload = 'auto';
+    // iPhone only draws (and so only hands us) frames of videos that are visible
+    // on screen. A preview inside the card can be scrolled away (and then frames
+    // go stale), so it floats in a corner of the screen, always in view.
+    v.className = 'preview-float';
+    v.src = url;
+    document.body.append(v);
+    // iPhone ignores preload: a video only loads once it's told to play.
+    // Muted inline playback is always allowed, so start it, then rewind.
+    v.play().catch(() => {});
+    return v;
+  };
+  const dropVideo = (v) => { v.pause(); v.removeAttribute('src'); v.load(); v.remove(); };
+  let video = makeVideo();
+
+  // Safari sometimes stops handing new pictures to the canvas: drawing the
+  // video then gives the same old picture forever (the result froze after a
+  // second). A fresh player fixes it. ?freeze simulates this for testing.
+  const FREEZE = new URLSearchParams(location.search).has('freeze');
+  let draws = 0, frozenPic = null;
+  const drawVideo = (c) => {
+    if (FREEZE && ++draws > 20) {
+      if (!frozenPic) { frozenPic = new OffscreenCanvas(c.canvas.width, c.canvas.height); frozenPic.getContext('2d').drawImage(video, 0, 0, c.canvas.width, c.canvas.height); }
+      c.drawImage(frozenPic, 0, 0);
+      return;
+    }
+    c.drawImage(video, 0, 0, c.canvas.width, c.canvas.height);
+  };
 
   const cleanup = [];
   let finalized = false; // until then, an error must shut the encoder down (or it stays alive and holds memory)
-  cleanup.push(() => { video.pause(); video.removeAttribute('src'); video.load(); video.remove(); URL.revokeObjectURL(url); });
+  cleanup.push(() => { dropVideo(video); URL.revokeObjectURL(url); });
 
   try {
     await new Promise((resolve, reject) => {
@@ -232,7 +251,7 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     // Draw the current picture; in step mode, if it looks like the previous
     // frame while the video is moving, wait and draw again, then nudge the seek.
     const drawFresh = async (k, checkStale, reseek) => {
-      ctx.drawImage(video, 0, 0, s.outW, s.outH);
+      drawVideo(ctx);
       if (!checkStale || NOCHECK) return;
       let g = grey();
       if (prevGrey) {
@@ -242,7 +261,7 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
           const tries = [16, 33, 66, 'reseek', 33, 66];
           for (const t of tries) {
             if (t === 'reseek') await reseek(); else await nextPaint(t);
-            ctx.drawImage(video, 0, 0, s.outW, s.outH);
+            drawVideo(ctx);
             g = grey(); d = diff(g, prevGrey);
             if (!isStale(d)) break;
           }
@@ -255,6 +274,29 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
         if (!isStale(d)) motion = motion ? motion * 0.85 + d * 0.15 : d;
       }
       prevGrey = g;
+    };
+
+    // Frozen-picture check: real camera video never repeats a picture exactly.
+    let lastPic = null, lastSrc = -1, stillUntil = -1, stills = 0;
+    const isFrozen = (g, src, k) => !NOCHECK && lastPic && src !== lastSrc && k >= stillUntil && diff(g, lastPic) < 0.02;
+
+    // Replace the player with a fresh one (same file), ready at time t.
+    let rebuilds = 0;
+    const freshPlayer = async (t) => {
+      rebuilds++;
+      dropVideo(video);
+      draws = 0; frozenPic = null;
+      video = makeVideo();
+      await new Promise((resolve, reject) => {
+        const to = setTimeout(() => reject(new Error('Safari took too long to reopen this video.')), 60000);
+        const ok = () => { if (video.readyState >= 2) { clearTimeout(to); resolve(); } };
+        video.addEventListener('loadeddata', ok);
+        video.addEventListener('playing', ok);
+        video.addEventListener('timeupdate', ok);
+        ok();
+      });
+      video.pause();
+      await new Promise((r) => { video.addEventListener('seeked', r, { once: true }); video.currentTime = t; setTimeout(r, 5000); });
     };
 
     const encodeFrame = async (k, checkStale = false, reseek = null) => {
@@ -336,6 +378,18 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
         if (mt !== null) verified++;
         // Without timestamps to go on, fall back to comparing pictures.
         await drawFresh(k, mt === null, () => seekTo(Math.min(m.duration - 0.001, t + 0.25 * srcFrameDur)));
+        // Exactly the same picture as a different earlier frame: the player is
+        // stuck. Open the video afresh and take this frame again.
+        const src = Math.floor(t * srcFps + 1e-6);
+        let g = grey();
+        if (isFrozen(g, src, k)) {
+          await freshPlayer(t);
+          await seekTo(t);
+          drawVideo(ctx);
+          g = grey();
+          if (isFrozen(g, src, k)) stillUntil = k + 30 * ++stills; // really the same picture (a still moment): check less often
+        }
+        lastPic = g; lastSrc = src;
         submit(k);
         bySeek++;
         await drain(4);
@@ -390,11 +444,14 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
               // The player already moved on: the picture drawn now could be
               // the next frame, not this one.
               if (video.currentTime > mt + srcFrameDur - tol) return stop('gap');
-              ctx.drawImage(video, 0, 0, s.outW, s.outH);
+              drawVideo(ctx);
+              const g = grey();
+              const src = Math.round(mt * srcFps);
+              if (isFrozen(g, src, next)) return stop('frozen');
+              lastPic = g; lastSrc = src;
               // Same picture as last time while things are moving: Safari
               // handed over the old frame. Fetch this one by seeking.
               if (!NOCHECK && next >= skipChecksUntil) {
-                const g = grey();
                 if (prevGrey) {
                   const d = diff(g, prevGrey);
                   if (motion > 0.4 && d < motion * 0.25) return stop('gap');
@@ -419,6 +476,7 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
 
         checkAbort();
         if (why === 'busy') await drain(1);
+        else if (why === 'frozen') await freshPlayer(tAt(next));
         else if (why === 'stalled') { stalls++; await seekFrame(next++); }
         else if (why === 'ended') { while (next < total) { checkAbort(); await seekFrame(next++); } }
         else if (why === 'gap') {
@@ -430,7 +488,7 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
         }
       }
       await drain(0);
-      console.info('[playback] frames', total, 'played', byPlay, 'seeked', bySeek, 'gaps', gaps, 'final rate', rate);
+      console.info('[playback] fresh players', rebuilds, 'frames', total, 'played', byPlay, 'seeked', bySeek, 'gaps', gaps, 'final rate', rate);
       console.info('[playback] verified', verified, 'corrected', corrected, 'stale fixed', staleFixed, 'kept as still', staleLeft);
     } else {
       // Long-GOP video (H.264/HEVC that Safari's decoder rejected): play it and
