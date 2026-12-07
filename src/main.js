@@ -16,7 +16,7 @@ const IS_IOS = /iP(hone|ad|od)/.test(navigator.userAgent) ||
   (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 let userPaused = false;  // Pause button
 let autoPaused = false;  // app is in the background (iPhone)
-let lastVisibleAt = Date.now();
+let lastVisibleAt = 0; // last time the app came back on screen
 const RETURN_GRACE_MS = 1500; // codecs can report "unsupported" just after returning
 const isPaused = () => userPaused || autoPaused;
 
@@ -404,10 +404,26 @@ function onWorkerMessage(e) {
       break;
     case 'error':
       if (wasInterrupted(job)) failOrRetry(job, m.message);
-      else if (m.code === 'decode' && !job.triedPlayback) runPlayback(job);
+      else if (/prores/i.test(m.message) && !job.triedPlayback) runPlayback(job);
+      else if ((job.fastRetries || 0) < 2) retryFast(job, m.message);
+      else if (!job.triedPlayback) runPlayback(job);
       else failOrRetry(job, m.message);
       break;
   }
+}
+
+// Safari's decoder sometimes fails to start (busy hardware, just after another
+// video). That's usually temporary: retry with a fresh worker after a pause.
+function retryFast(job, message) {
+  console.warn('Retrying after:', message);
+  job.fastRetries = (job.fastRetries || 0) + 1;
+  if (worker) { worker.terminate(); worker = null; }
+  if (running === job) running = null;
+  job.status = 'queued';
+  job.info = null;
+  queue.unshift(job);
+  render(job);
+  setTimeout(pump, 1500);
 }
 
 // Slow but sure path for ProRes and decoder failures (see playback.js).
@@ -686,10 +702,22 @@ function render(job) {
         <div class="status"></div>
         <button class="btn small save" hidden>Save</button>
         <button class="btn small use-min" hidden></button>
+        <button class="btn small retry" hidden>Retry</button>
       </div>`;
     job.el.querySelector('.name').textContent = job.file.name;
     job.el.querySelector('.x').addEventListener('click', () => removeJob(job));
     job.el.querySelector('.save').addEventListener('click', () => saveJobs([job]));
+    job.el.querySelector('.retry').addEventListener('click', () => {
+      Object.assign(job, {
+        status: 'queued', error: null, info: null, progress: 0, attempts: 0,
+        fastRetries: 0, triedPlayback: false, usePlayback: false, interrupted: false, note: null,
+      });
+      queue.push(job);
+      render(job);
+      updateSummary();
+      startScreenOn();
+      pump();
+    });
     job.el.querySelector('.use-min').addEventListener('click', () => {
       job.targetBytes = Math.ceil(job.plan.minBytes / MB) * MB;
       plan(job);
@@ -718,6 +746,7 @@ function render(job) {
   save.hidden = job.status !== 'done';
   save.textContent = job.saved ? 'Saved ✓' : 'Save';
   useMin.hidden = job.status !== 'blocked';
+  el.querySelector('.retry').hidden = !(job.status === 'error' || job.status === 'canceled');
   el.querySelector('.x').setAttribute('aria-label', job.status === 'working' ? 'Cancel and remove' : 'Remove');
 
   const estimate = job.plan?.estimate ? `about ${fmtBytes(job.plan.estimate)}` : '';
@@ -749,7 +778,7 @@ function render(job) {
       }
       status.textContent = job.info
         ? `${job.info.slow ? 'Compressing (ProRes mode, plays through once)' : 'Compressing'} ${pct}%${eta}`
-        : 'Reading video…';
+        : 'Compressing…';
       break;
     }
     case 'done': {
@@ -767,9 +796,12 @@ function render(job) {
       status.textContent = 'Canceled';
       break;
     case 'rejected':
-    case 'error':
       bar.style.width = '0%';
       status.textContent = job.error;
+      break;
+    case 'error':
+      bar.style.width = '0%';
+      status.textContent = `Couldn’t compress this one. ${job.error}`;
       break;
   }
 }

@@ -65,6 +65,7 @@ export async function startScreenOn() {
       wakeLock.addEventListener('release', () => { wakeLock = null; });
     }
   } catch {}
+  if (wakeLock) return; // iPhone's own keep-awake works: don't use the video
   if (!video) {
     video = document.createElement('video');
     video.src = './keepawake.mp4';

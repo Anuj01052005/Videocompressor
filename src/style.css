@@ -132,3 +132,7 @@ body {
 .sleep-text { position: absolute; top: 40%; left: 10%; color: #3a3d44; font-size: 15px; line-height: 1.6; transition: top 2s, left 2s; }
 .sleep-text #sleep-1 { color: #5a5f69; font-size: 20px; font-weight: 600; }
 .sleep-3 { font-size: 12px; margin-top: 6px; }
+
+/* Video used by the ProRes path: must stay "visible" to iPhone to decode frames. */
+.frame-src { position: fixed; right: 0; bottom: 0; width: 2px; height: 2px; opacity: 0.01; pointer-events: none; }
+.retry { background: #2a2e38; }

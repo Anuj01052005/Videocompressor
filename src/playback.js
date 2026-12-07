@@ -23,22 +23,32 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
   video.setAttribute('playsinline', '');
   video.setAttribute('muted', '');
   video.preload = 'auto';
-  video.className = 'sr';
+  video.className = 'frame-src';
   video.src = url;
   document.body.append(video);
+  // iPhone ignores preload: a video only loads once it's told to play.
+  // Muted inline playback is always allowed, so start it, then rewind.
+  video.play().catch(() => {});
 
   const cleanup = [];
   cleanup.push(() => { video.pause(); video.removeAttribute('src'); video.load(); video.remove(); URL.revokeObjectURL(url); });
 
   try {
     await new Promise((resolve, reject) => {
-      video.onloadeddata = resolve;
-      video.onerror = () => reject(new Error('This video format can’t be opened on this device.'));
-      setTimeout(() => reject(new Error('This video format can’t be opened on this device.')), 20000);
+      const ok = () => { if (video.videoWidth) resolve(); };
+      video.addEventListener('loadeddata', () => resolve());
+      video.addEventListener('playing', ok);
+      video.addEventListener('timeupdate', ok);
+      video.onerror = () => reject(new Error('Safari couldn’t play this video file.'));
+      // Big files from Photos can take a while to open; nudge playback meanwhile.
+      const nudge = setInterval(() => { if (video.paused && !document.hidden) video.play().catch(() => {}); }, 1000);
+      setTimeout(() => { clearInterval(nudge); reject(new Error('Safari took too long to open this video.')); }, 60000);
+      video.addEventListener('loadeddata', () => clearInterval(nudge));
     });
+    video.pause();
 
     // Some browsers play only the sound of formats they can't show.
-    if (!video.videoWidth || !video.videoHeight) throw new Error('This video’s format (like ProRes) can’t be opened on this device.');
+    if (!video.videoWidth || !video.videoHeight) throw new Error('Safari could play the sound but not the picture of this video.');
 
     const m = {
       duration: meta?.duration || video.duration,
@@ -158,7 +168,7 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     await finished;
     // The last frame may still be encoding.
     while (busy) await new Promise((r) => setTimeout(r, 20));
-    if (lastT === -Infinity) throw new Error('This video’s format (like ProRes) can’t be opened on this device.');
+    if (lastT === -Infinity) throw new Error('Safari didn’t show any frames of this video.');
 
     videoSource.close();
     await audioDone;
