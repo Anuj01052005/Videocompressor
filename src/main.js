@@ -81,6 +81,7 @@ function settingsChanged() {
       job.targetBytes = null;
       job.scale = 1;
       job.corrected = false;
+      resetParts(job);
       plan(job);
       render(job);
     }
@@ -338,7 +339,7 @@ function pump() {
   if (settings.background) startKeepAlive();
   job.stalled = false;
   if (job.usePlayback || FORCE_PLAYBACK) { runPlayback(job); return; }
-  getWorker().postMessage({ type: 'compress', id: job.id, file: job.file, outName: job.outName, settings: jobSettings(job) });
+  getWorker().postMessage({ type: 'compress', id: job.id, file: job.file, outName: job.outName, settings: jobSettings(job), parts: job.parts || [] });
 }
 
 function onWorkerMessage(e) {
@@ -378,6 +379,7 @@ function onWorkerMessage(e) {
         const target = jobSettings(job).targetBytes;
         worker?.postMessage({ type: 'delete', outName: job.outName });
         job.corrected = true;
+        resetParts(job);
         job.scale = (job.scale || 1) * (target / out.size) * 0.97;
         job.status = 'queued';
         job.note = `Came out at ${fmtBytes(out.size)}. Adjusting to fit ${fmtBytes(target)}…`;
@@ -395,6 +397,10 @@ function onWorkerMessage(e) {
     }
     case 'canceled':
       finish(job, { status: 'canceled' });
+      break;
+    case 'part':
+      // A finished piece: kept on disk, so an interruption won't redo it.
+      job.parts = [...new Set([...(job.parts || []), m.i])];
       break;
     case 'paused':
     case 'resumed':
@@ -490,7 +496,7 @@ function failOrRetry(job, message) {
     worker?.postMessage({ type: 'delete', outName: job.outName });
     job.status = 'queued';
     job.interrupted = true;
-    job.note = 'Interrupted while you were away. Restarting…';
+    job.note = job.parts?.length ? 'Interrupted while you were away. Continuing…' : 'Interrupted while you were away. Restarting…';
     queue.unshift(job);
     render(job);
     pump();
@@ -675,10 +681,24 @@ function removeJob(job) {
   const qi = queue.indexOf(job);
   if (qi >= 0) queue.splice(qi, 1);
   if (job.status === 'done' && job.result !== job.file) deleteOutputHere(job.outName);
+  resetParts(job);
   job.el?.remove();
   jobs.delete(job.id);
   updateSummary();
   pump();
+}
+
+// Forget a job's finished pieces and delete their files.
+function resetParts(job) {
+  job.parts = [];
+  setTimeout(async () => {
+    try {
+      const dir = await navigator.storage.getDirectory();
+      for await (const [name] of dir.entries()) {
+        if (name.startsWith(`${job.outName}.part`)) await dir.removeEntry(name).catch(() => {});
+      }
+    } catch {}
+  }, 600);
 }
 
 async function deleteOutputHere(name) {
@@ -712,6 +732,7 @@ function render(job) {
         status: 'queued', error: null, info: null, progress: 0, attempts: 0,
         fastRetries: 0, triedPlayback: false, usePlayback: false, interrupted: false, note: null,
       });
+      resetParts(job);
       queue.push(job);
       render(job);
       updateSummary();
@@ -882,7 +903,7 @@ function fmtTime(s) {
   try {
     const dir = await navigator.storage.getDirectory();
     for await (const [name] of dir.entries()) {
-      if (name.endsWith('-compressed.mp4')) await dir.removeEntry(name).catch(() => {});
+      if (name.includes('-compressed.mp4')) await dir.removeEntry(name).catch(() => {});
     }
   } catch {}
 })();

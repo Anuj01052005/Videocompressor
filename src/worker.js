@@ -22,6 +22,8 @@ import {
   Quality,
   getFirstEncodableVideoCodec,
   canEncodeVideo,
+  EncodedVideoPacketSource,
+  EncodedPacketSink,
 } from 'mediabunny';
 import { pickSettings, estimateBytes } from './sizing.js';
 
@@ -30,7 +32,7 @@ let current = null; // { id, conversion, canceled, paused, pauseCtl, resume }
 self.onmessage = async (e) => {
   const msg = e.data;
   if (msg.type === 'compress') {
-    await compress(msg.id, msg.file, msg.outName, msg.settings);
+    await compress(msg.id, msg.file, msg.outName, msg.settings, msg.parts || []);
   } else if (msg.type === 'probe') {
     try {
       const input = new Input({ source: new BlobSource(msg.file), formats: ALL_FORMATS });
@@ -123,12 +125,47 @@ async function deleteOutput(outName) {
 
 // ---- Main job ------------------------------------------------------------
 
-async function compress(id, file, outName, settings) {
+// Videos longer than this are done in pieces, so an interruption only costs
+// the current piece instead of the whole video.
+const SEGMENT_SECONDS = 30;
+const SEGMENT_FROM = 45;
+
+async function compress(id, file, outName, settings, partsDone) {
   current = { id, conversion: null, canceled: false, paused: false, pauseCtl: null, resume: null };
   const started = performance.now();
   let pausedFor = 0;
   let disk = null;
   let input = null;
+
+  // Runs a conversion to the end, stopping whenever we're asked to pause.
+  async function run(conversion, mapProgress) {
+    current.conversion = conversion;
+    let lastPost = 0;
+    conversion.onProgress = (p) => {
+      const now = performance.now();
+      if (now - lastPost > 200 || p >= 1) {
+        lastPost = now;
+        post({ type: 'progress', id, progress: mapProgress(p), elapsed: (now - started - pausedFor) / 1000 });
+      }
+    };
+    for (;;) {
+      if (current.paused) {
+        post({ type: 'paused', id });
+        const t = performance.now();
+        await new Promise((r) => { current.resume = r; });
+        current.resume = null;
+        pausedFor += performance.now() - t;
+        if (current.canceled) throw new ConversionCanceledError();
+        post({ type: 'resumed', id });
+      }
+      current.pauseCtl = new AbortController();
+      if (current.paused) current.pauseCtl.abort();
+      await conversion.execute({ pauseSignal: current.pauseCtl.signal });
+      if (conversion.state === 'done') return;
+      if (current.canceled) throw new ConversionCanceledError();
+    }
+  }
+
   try {
     input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
     const meta = await probe(input, file);
@@ -156,71 +193,78 @@ async function compress(id, file, outName, settings) {
       info: { ...meta, outW: s.outW, outH: s.outH, outFps: s.fps, bitrate: s.bitrate, codec, estimate: estimateBytes(meta, s) },
     });
 
-    disk = await openDiskTarget(outName);
-    const target = disk ? disk.target : new BufferTarget();
-    const output = new Output({ format: new Mp4OutputFormat({ fastStart: false }), target });
-
-    const conversion = await Conversion.init({
-      input,
-      output,
-      tracks: 'primary',
-      showWarnings: false,
-      video: {
-        width: s.resized ? s.outW : undefined,
-        frameRate: meta.fps > 31 ? s.fps : undefined, // 60 -> 30 fps halves the work
-        codec,
-        quality: new Quality({ bitrate: s.bitrate, bitrateMode: s.bitrateMode }),
-        forceTranscode: true,
-        // Browsers already pick the hardware encoder when one exists; requiring
-        // it makes configure() fail on devices/videos the hardware can't take.
-        hardwareAcceleration: 'no-preference',
-      },
-      // Audio is copied untouched when the MP4 can hold it (iPhone AAC can);
-      // otherwise it is re-encoded with whatever codec this device supports.
-      // (No bitrate here: setting one would force a re-encode.)
-      audio: {},
-    });
-    current.conversion = conversion;
-
-    if (!conversion.isValid) {
-      const why = conversion.discardedTracks.map((t) => `${t.track.type}: ${t.reason}`).join(', ');
-      throw new Error(`Can't convert this file (${why}).`);
-    }
-    const droppedAudio = conversion.discardedTracks.some((t) => t.track.type === 'audio');
-
-    let lastPost = 0;
-    conversion.onProgress = (p) => {
-      const now = performance.now();
-      if (now - lastPost > 200 || p >= 1) {
-        lastPost = now;
-        post({ type: 'progress', id, progress: p, elapsed: (now - started - pausedFor) / 1000 });
-      }
+    const videoOptions = {
+      width: s.resized ? s.outW : undefined,
+      frameRate: meta.fps > 31 ? s.fps : undefined, // 60 -> 30 fps halves the work
+      codec,
+      quality: new Quality({ bitrate: s.bitrate, bitrateMode: s.bitrateMode }),
+      forceTranscode: true,
+      // Browsers already pick the hardware encoder when one exists; requiring
+      // it makes configure() fail on devices/videos the hardware can't take.
+      hardwareAcceleration: 'no-preference',
     };
 
-    // Run, stopping whenever we're asked to pause, until the video is done.
-    for (;;) {
-      if (current.paused) {
-        post({ type: 'paused', id });
-        const t = performance.now();
-        await new Promise((r) => { current.resume = r; });
-        current.resume = null;
-        pausedFor += performance.now() - t;
-        if (current.canceled) throw new ConversionCanceledError();
-        post({ type: 'resumed', id });
+    const segmented = meta.duration > SEGMENT_FROM && navigator.storage?.getDirectory;
+    let droppedAudio = false;
+
+    if (segmented) {
+      // 1. Encode the video in pieces; each finished piece is kept on disk.
+      const n = Math.ceil(meta.duration / SEGMENT_SECONDS);
+      const have = new Set(partsDone);
+      for (let i = 0; i < n; i++) {
+        if (have.has(i) && (await partExists(outName, i))) continue;
+        const pd = await openDiskTarget(partName(outName, i));
+        if (!pd) throw new Error('Not enough free storage on this device to save the result.');
+        const out = new Output({ format: new Mp4OutputFormat({ fastStart: false }), target: pd.target });
+        const conv = await Conversion.init({
+          input, output: out, tracks: 'primary', showWarnings: false,
+          trim: { start: i * SEGMENT_SECONDS, end: Math.min((i + 1) * SEGMENT_SECONDS, meta.duration) },
+          video: videoOptions,
+          audio: { discard: true },
+        });
+        if (!conv.isValid) throw new Error("Can't convert this file.");
+        try {
+          await run(conv, (p) => ((i + p) / n) * 0.98);
+        } catch (err) {
+          try { pd.access.close(); } catch {}
+          await deleteOutput(partName(outName, i));
+          throw err;
+        }
+        post({ type: 'part', id, i });
       }
-      current.pauseCtl = new AbortController();
-      if (current.paused) current.pauseCtl.abort();
-      await conversion.execute({ pauseSignal: current.pauseCtl.signal });
-      if (conversion.state === 'done') break;
-      if (current.canceled) throw new ConversionCanceledError();
+
+      // 2. Join the pieces, and copy the original audio in once.
+      post({ type: 'progress', id, progress: 0.985, elapsed: (performance.now() - started - pausedFor) / 1000 });
+      disk = await openDiskTarget(outName);
+      if (!disk) throw new Error('Not enough free storage on this device to save the result.');
+      const output = new Output({ format: new Mp4OutputFormat({ fastStart: false }), target: disk.target });
+      droppedAudio = await joinParts({ input, output, outName, n, codec, fps: s.fps });
+    } else {
+      disk = await openDiskTarget(outName);
+      const target = disk ? disk.target : new BufferTarget();
+      const output = new Output({ format: new Mp4OutputFormat({ fastStart: false }), target });
+      const conversion = await Conversion.init({
+        input, output, tracks: 'primary', showWarnings: false,
+        video: videoOptions,
+        // Audio is copied untouched when the MP4 can hold it (iPhone AAC can);
+        // otherwise it is re-encoded with whatever codec this device supports.
+        // (No bitrate here: setting one would force a re-encode.)
+        audio: {},
+      });
+      if (!conversion.isValid) {
+        const why = conversion.discardedTracks.map((t) => `${t.track.type}: ${t.reason}`).join(', ');
+        throw new Error(`Can't convert this file (${why}).`);
+      }
+      droppedAudio = conversion.discardedTracks.some((t) => t.track.type === 'audio');
+      await run(conversion, (p) => p);
+      if (!disk) {
+        post({ type: 'done', id, file: new File([target.buffer], outName, { type: 'video/mp4' }), droppedAudio,
+          elapsed: (performance.now() - started - pausedFor) / 1000 });
+        return;
+      }
     }
 
-    let result;
-    if (disk) {
-      result = await disk.fh.getFile();
-    } else {
-      result = new File([target.buffer], outName, { type: 'video/mp4' });
-    }
+    const result = await disk.fh.getFile();
     post({
       type: 'done', id, file: result, droppedAudio,
       elapsed: (performance.now() - started - pausedFor) / 1000,
@@ -239,6 +283,69 @@ async function compress(id, file, outName, settings) {
     try { input?.dispose?.(); } catch {}
     current = null;
   }
+}
+
+const partName = (outName, i) => `${outName}.part${i}.mp4`;
+
+async function partExists(outName, i) {
+  try {
+    const dir = await navigator.storage.getDirectory();
+    const f = await (await dir.getFileHandle(partName(outName, i))).getFile();
+    return f.size > 0;
+  } catch { return false; }
+}
+
+// Stitch the video pieces back together (no re-encoding) and add the audio
+// from the original file. Returns true if the audio had to be dropped.
+async function joinParts({ input, output, outName, n, codec, fps }) {
+  const dir = await navigator.storage.getDirectory();
+  const videoSource = new EncodedVideoPacketSource(codec);
+  const parts = [];
+  for (let i = 0; i < n; i++) {
+    const f = await (await dir.getFileHandle(partName(outName, i))).getFile();
+    const pin = new Input({ source: new BlobSource(f), formats: ALL_FORMATS });
+    parts.push({ pin, track: await pin.getPrimaryVideoTrack() });
+  }
+  output.addVideoTrack(videoSource, { rotation: await parts[0].track.getRotation(), frameRate: fps });
+
+  let audioConv = null;
+  try {
+    audioConv = await Conversion.init({
+      input, output, composable: true, tracks: 'primary', showWarnings: false,
+      video: { discard: true }, audio: {},
+    });
+    if (!audioConv.utilizedTracks.length) audioConv = null;
+  } catch { audioConv = null; }
+  const hadAudio = !!(await input.getPrimaryAudioTrack());
+
+  await output.start();
+  const audioDone = audioConv ? audioConv.execute() : Promise.resolve();
+
+  let lastTs = -Infinity;
+  let firstPacket = true;
+  for (let i = 0; i < n; i++) {
+    const { track } = parts[i];
+    const config = await track.getDecoderConfig();
+    const sink = new EncodedPacketSink(track);
+    const first = await sink.getFirstPacket();
+    // Pieces may start at 0 or at their real time; line them up either way.
+    const offset = first && first.timestamp < i * SEGMENT_SECONDS - 0.5 ? i * SEGMENT_SECONDS : 0;
+    const end = (i + 1) * SEGMENT_SECONDS - 1e-4;
+    for await (const packet of sink.packets()) {
+      const ts = packet.timestamp + offset;
+      if (i < n - 1 && ts >= end) continue; // belongs to the next piece
+      if (ts <= lastTs) continue;           // duplicate frame at a boundary
+      await videoSource.add(packet.clone({ timestamp: ts }), firstPacket ? { decoderConfig: config } : undefined);
+      firstPacket = false;
+      lastTs = ts;
+    }
+  }
+  videoSource.close();
+  await audioDone;
+  await output.finalize();
+  for (const { pin } of parts) { try { pin.dispose?.(); } catch {} }
+  for (let i = 0; i < n; i++) await deleteOutput(partName(outName, i));
+  return hadAudio && !audioConv;
 }
 
 function friendly(err) {
