@@ -13,7 +13,7 @@ import { pickSettings, estimateBytes } from './sizing.js';
 export async function compressViaPlayback({ file, outName, settings, meta, onInfo, onProgress, signal, control = {}, container = null }) {
   const {
     Input, Output, Conversion, BlobSource, ALL_FORMATS, Mp4OutputFormat, StreamTarget, BufferTarget,
-    VideoSampleSource, VideoSample, Quality, canEncodeVideo, getFirstEncodableVideoCodec,
+    VideoSampleSource, VideoSample, Quality, canEncodeVideo, getFirstEncodableVideoCodec, canEncodeAudio,
   } = await import('mediabunny');
 
   const url = URL.createObjectURL(file);
@@ -98,10 +98,26 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
     cleanup.push(() => input.dispose?.());
     let audioConv = null;
+    let sourceCodec = null;
     try {
+      sourceCodec = await (await input.getPrimaryVideoTrack())?.getCodec?.();
+    } catch {}
+    try {
+      // ProRes clips carry raw (PCM) audio, which can be half the file: turn it
+      // into AAC when the device can; otherwise copy it as it is.
+      let audio = {};
+      const at = await input.getPrimaryAudioTrack();
+      const ac = at ? await at.getCodec() : null;
+      if (ac && /^pcm/.test(ac)) {
+        const ch = await at.getNumberOfChannels?.() ?? 2;
+        const sr = await at.getSampleRate?.() ?? 48000;
+        if (await canEncodeAudio('aac', { numberOfChannels: ch, sampleRate: sr, bitrate: 160_000 }).catch(() => false)) {
+          audio = { codec: 'aac', quality: new Quality({ bitrate: 160_000 }) };
+        }
+      }
       audioConv = await Conversion.init({
         input, output, composable: true, tracks: 'primary', showWarnings: false,
-        video: { discard: true }, audio: {},
+        video: { discard: true }, audio,
       });
       if (!audioConv.utilizedTracks.length) audioConv = null;
     } catch { audioConv = null; }
@@ -109,71 +125,88 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     await output.start();
     const audioDone = audioConv ? audioConv.execute() : Promise.resolve();
 
-    // Grab frames while the video plays.
     const canvas = new OffscreenCanvas(s.outW, s.outH);
     const ctx = canvas.getContext('2d');
-    const minGap = 1 / s.fps - 0.004;
-    let lastT = -Infinity;
-    let busy = false;
-    let failed = null;
+    const frameDur = 1 / s.fps;
+    const total = Math.max(1, Math.floor(m.duration * s.fps));
+    let grabbed = 0;
 
-    const canPlay = () => !document.hidden && !video.ended && !control.paused;
-    const resumeOnReturn = () => { if (canPlay() && !busy) video.play().catch(() => {}); };
-    // Pause / Resume buttons.
+    const checkAbort = () => { if (signal?.aborted) throw Object.assign(new Error('canceled'), { canceled: true }); };
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     control.pause = () => video.pause();
-    control.resume = () => { if (canPlay() && !busy) video.play().catch(() => {}); };
-    document.addEventListener('visibilitychange', resumeOnReturn);
-    cleanup.push(() => document.removeEventListener('visibilitychange', resumeOnReturn));
+    control.resume = () => {};
 
-    const finished = new Promise((resolve, reject) => {
-      const onAbort = () => reject(Object.assign(new Error('canceled'), { canceled: true }));
-      if (signal?.aborted) onAbort();
-      signal?.addEventListener('abort', onAbort);
-      video.onended = resolve;
-      video.onerror = () => reject(new Error('Playback failed.'));
+    // Encode one frame at an exact, evenly spaced timestamp. Waiting for the
+    // encoder here means no frame is ever dropped or doubled.
+    const encodeFrame = async (k) => {
+      ctx.drawImage(video, 0, 0, s.outW, s.outH);
+      const sample = new VideoSample(canvas, { timestamp: k * frameDur, duration: frameDur });
+      try { await videoSource.add(sample); } finally { sample.close(); }
+      grabbed++;
+      onProgress?.(Math.min(0.99, (k + 1) / total));
+    };
 
-      const grab = async (t) => {
-        if (busy || t - lastT < minGap) return;
-        lastT = t;
-        ctx.drawImage(video, 0, 0, s.outW, s.outH);
-        const sample = new VideoSample(canvas, { timestamp: t, duration: 1 / s.fps });
-        busy = true;
-        // Pause while the encoder catches up, so no frames are dropped.
-        const wasPlaying = !video.paused;
-        const p = videoSource.add(sample);
-        const quick = await Promise.race([p.then(() => true), new Promise((r) => setTimeout(() => r(false), 30))]);
-        if (!quick) { video.pause(); await p; }
-        sample.close();
-        busy = false;
-        if (!quick && wasPlaying && canPlay()) video.play().catch(() => {});
-        onProgress?.(Math.min(0.99, t / m.duration));
-      };
+    // ProRes (and other formats where every frame is a full picture) can jump
+    // straight to any frame cheaply, so step through frame by frame: exact,
+    // smooth, and independent of how fast the phone can play the video.
+    const stepMode = !['avc', 'hevc', 'vp8', 'vp9', 'av1'].includes(sourceCodec)
+      || new URLSearchParams(location.search).has('step'); // testing aid
 
-      // Frames arrive through requestVideoFrameCallback; a timer also grabs
-      // frames in case those callbacks stop (iPhone can throttle them).
-      let lastCallback = 0;
-      if ('requestVideoFrameCallback' in video) {
-        const onFrame = (_now, md) => {
-          lastCallback = performance.now();
-          grab(md.mediaTime).catch((e) => { failed = e; reject(e); });
-          if (!video.ended && !failed) video.requestVideoFrameCallback(onFrame);
+    if (stepMode) {
+      const seekTo = (t) => new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('Safari stopped responding while reading this video.')), 20000);
+        const onSeeked = () => {
+          video.removeEventListener('seeked', onSeeked);
+          clearTimeout(timeout);
+          resolve(); // after 'seeked' the new frame is ready to draw
         };
-        video.requestVideoFrameCallback(onFrame);
+        video.addEventListener('seeked', onSeeked);
+        video.currentTime = t;
+      });
+      video.pause();
+      for (let k = 0; k < total; k++) {
+        checkAbort();
+        while (control.paused || document.hidden) { await sleep(250); checkAbort(); }
+        // Middle of the output frame: picks the right source frame at any fps.
+        await seekTo(Math.min(m.duration - 0.001, (k + 0.5) * frameDur));
+        await encodeFrame(k);
       }
-      const timer = setInterval(() => {
-        if (video.ended || failed) { clearInterval(timer); return; }
-        if (video.paused || busy || performance.now() - lastCallback < 250) return;
-        grab(video.currentTime).catch((e) => { failed = e; reject(e); });
-      }, Math.max(15, 1000 / s.fps / 2));
-      cleanup.push(() => clearInterval(timer));
-    });
-
-    video.currentTime = 0;
-    if (!control.paused) await video.play();
-    await finished;
-    // The last frame may still be encoding.
-    while (busy) await new Promise((r) => setTimeout(r, 20));
-    if (lastT === -Infinity) throw new Error('Safari didn’t show any frames of this video.');
+    } else {
+      // Long-GOP video (H.264/HEVC that Safari's decoder rejected): play it and
+      // capture frames, snapping each to the output frame grid.
+      let lastK = -1;
+      let busy = false;
+      const canPlay = () => !document.hidden && !video.ended && !control.paused;
+      control.resume = () => { if (canPlay() && !busy) video.play().catch(() => {}); };
+      const onVis = () => control.resume();
+      document.addEventListener('visibilitychange', onVis);
+      cleanup.push(() => document.removeEventListener('visibilitychange', onVis));
+      await new Promise((resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(Object.assign(new Error('canceled'), { canceled: true })));
+        video.onended = resolve;
+        video.onerror = () => reject(new Error('Playback failed.'));
+        const take = async (t) => {
+          const k = Math.round(t * s.fps);
+          if (busy || k <= lastK || k >= total) return;
+          lastK = k;
+          busy = true;
+          video.pause(); // let the encoder keep up, so frames aren't dropped
+          try { await encodeFrame(k); } catch (e) { reject(e); return; } finally { busy = false; }
+          if (canPlay()) video.play().catch(() => {});
+        };
+        const onFrame = (_now, md) => {
+          take(md.mediaTime);
+          if (!video.ended) video.requestVideoFrameCallback(onFrame);
+        };
+        if ('requestVideoFrameCallback' in video) video.requestVideoFrameCallback(onFrame);
+        const timer = setInterval(() => { if (!video.paused) take(video.currentTime); }, 15);
+        cleanup.push(() => clearInterval(timer));
+        video.currentTime = 0;
+        if (!control.paused) video.play().catch((e) => { if (e?.name !== 'AbortError') reject(e); });
+      });
+      while (busy) await sleep(20);
+    }
+    if (!grabbed) throw new Error('Safari didn’t show any frames of this video.');
 
     videoSource.close();
     await audioDone;
