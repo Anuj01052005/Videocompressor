@@ -1098,7 +1098,11 @@ const myEntry = (document.querySelector('script[type="module"][src*="assets/inde
 let checkingUpdate = false;
 async function checkForUpdate() {
   if (!import.meta.env.PROD || !myEntry || checkingUpdate || document.hidden) return;
-  const busy = () => [...jobs.values()].some((j) => j.status === 'queued' || j.status === 'working');
+  // Anything a reload would lose: work in progress, errors, videos waiting for
+  // "Use N MB", and originals handed back as they were (only real results are on disk).
+  const busy = () => [...jobs.values()].some((j) => !j.restored && (
+    ['queued', 'working', 'blocked', 'error', 'canceled', 'rejected'].includes(j.status) ||
+    (j.status === 'done' && j.result === j.file)));
   if (busy()) return;
   checkingUpdate = true;
   try {
