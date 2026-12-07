@@ -48,7 +48,7 @@ async function workerWritable(outName) {
 }
 const NOCHECK = new URLSearchParams(location.search).has('nocheck'); // testing aid
 
-export async function compressViaPlayback({ file, outName, settings, meta, onInfo, onProgress, signal, control = {}, container = null }) {
+export async function compressViaPlayback({ file, outName, settings, meta, onInfo, onProgress, signal, control = {}, container = null, audioLevel = 0 }) {
   const {
     Input, Output, Conversion, BlobSource, ALL_FORMATS, Mp4OutputFormat, StreamTarget, BufferTarget,
     VideoSampleSource, VideoSample, Quality, canEncodeVideo, getFirstEncodableVideoCodec, canEncodeAudio,
@@ -72,6 +72,7 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
   video.play().catch(() => {});
 
   const cleanup = [];
+  let finalized = false; // until then, an error must shut the encoder down (or it stays alive and holds memory)
   cleanup.push(() => { video.pause(); video.removeAttribute('src'); video.load(); video.remove(); URL.revokeObjectURL(url); });
 
   try {
@@ -159,10 +160,12 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     try {
       // ProRes clips carry raw (PCM) audio, which can be half the file: turn it
       // into AAC when the device can; otherwise copy it as it is.
-      let audio = {};
+      // audioLevel: 0 = best (PCM -> AAC), 1 = copy as it is, 2 = no audio
+      // (set by the caller after the audio failed on an earlier try).
+      let audio = audioLevel >= 2 ? { discard: true } : {};
       const at = await input.getPrimaryAudioTrack();
       const ac = at ? await at.getCodec() : null;
-      if (ac && /^pcm/.test(ac)) {
+      if (ac && /^pcm/.test(ac) && audioLevel === 0) {
         const ch = await at.getNumberOfChannels?.() ?? 2;
         const sr = await at.getSampleRate?.() ?? 48000;
         if (await canEncodeAudio('aac', { numberOfChannels: ch, sampleRate: sr, bitrate: 160_000 }).catch(() => false)) {
@@ -177,7 +180,15 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     } catch { audioConv = null; }
 
     await output.start();
-    const audioDone = audioConv ? audioConv.execute() : Promise.resolve();
+    // If the audio fails, stop right away (not after the whole video has been
+    // played through) so the caller can retry with simpler audio.
+    let audioErr = null;
+    const badAudio = audioLevel === 0 && new URLSearchParams(location.search).has('badaudio'); // testing aid
+    const audioDone = audioConv
+      ? (badAudio ? new Promise((_, rej) => setTimeout(() => rej(new Error('test')), 1500)) : audioConv.execute()).catch((e) => { audioErr = Object.assign(new Error(`Audio failed: ${e?.message || e}`), { audio: true }); throw audioErr; })
+      : Promise.resolve();
+    audioDone.catch(() => {});
+    cleanup.push(() => { if (!finalized) { audioConv?.cancel().catch(() => {}); output.cancel().catch(() => {}); } });
 
     const canvas = new OffscreenCanvas(s.outW, s.outH);
     const ctx = canvas.getContext('2d');
@@ -186,7 +197,10 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     const total = Math.max(1, Math.floor(m.duration * s.fps));
     let grabbed = 0;
 
-    const checkAbort = () => { if (signal?.aborted) throw Object.assign(new Error('canceled'), { canceled: true }); };
+    const checkAbort = () => {
+      if (signal?.aborted) throw Object.assign(new Error('canceled'), { canceled: true });
+      if (audioErr) throw audioErr;
+    };
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     control.pause = () => video.pause();
     control.resume = () => {};
@@ -458,6 +472,7 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     videoSource.close();
     await audioDone;
     await output.finalize();
+    finalized = true;
 
     const result = fileHandle
       ? await fileHandle.getFile()

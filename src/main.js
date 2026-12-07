@@ -28,6 +28,22 @@ const summaryText = $('#summary-text');
 const saveAllBtn = $('#save-all');
 const keepOpen = $('#keep-open');
 
+// Videos still waiting or in progress, kept so that if iPhone restarts the app
+// (it does when memory runs out) we can at least say which ones need adding again.
+// Read before anything can overwrite it.
+const PENDING_KEY = 'squeeze.pending';
+const lostOnStart = (() => { try { return JSON.parse(localStorage.getItem(PENDING_KEY) || '[]'); } catch { return []; } })();
+let lastPending = '';
+function writePending() {
+  const list = [...jobs.values()]
+    .filter((j) => !j.restored && (j.status === 'queued' || j.status === 'working' || j.status === 'blocked'))
+    .map((j) => ({ name: j.file.name, size: j.file.size }));
+  const text = JSON.stringify(list);
+  if (text === lastPending) return;
+  lastPending = text;
+  try { localStorage.setItem(PENDING_KEY, text); } catch {}
+}
+
 /** @type {Map<string, any>} */
 const jobs = new Map();
 const queue = [];
@@ -268,6 +284,7 @@ function getProber() {
     if (m.type !== 'probed') return;
     clearTimeout(probeTimer);
     probing = false;
+    if (!probeQueue.length) { prober.terminate(); prober = null; } // free its memory while idle
     nextProbe();
     const job = jobs.get(m.id);
     if (!job || !m.meta) return;
@@ -496,6 +513,7 @@ async function runPlayback(job) {
       signal: job.abort.signal,
       control: job.control,
       container: job.el?.querySelector('.preview-slot'),
+      audioLevel: job.audioLevel || 0,
       onInfo: (info) => { if (job.attempt !== attempt) return; job.info = info; job.lastActivity = Date.now(); render(job); },
       onProgress: (p) => {
         if (job.stalled || job.attempt !== attempt) return;
@@ -514,13 +532,20 @@ async function runPlayback(job) {
       // disk so it isn't lost if the app is closed before it's saved.
       if (!res.onDisk) res.file = (await storeOnDisk(job, res.file)) || res.file;
       if (job.stalled || job.removed || job.attempt !== attempt) return;
-      onWorkerMessage({ data: { type: 'done', id: job.id, file: res.file, elapsed: (performance.now() - job.started) / 1000 } });
+      onWorkerMessage({ data: { type: 'done', id: job.id, file: res.file, droppedAudio: (job.audioLevel || 0) >= 2, elapsed: (performance.now() - job.started) / 1000 } });
     }
   } catch (err) {
     console.error(err);
     if (job.stalled || job.removed || job.attempt !== attempt) return; // a newer attempt or removed
     if (err?.canceled) finish(job, { status: 'canceled' });
-    else if (isEncoderError(err?.message || err) && (job.encLevel || 0) < ENCODER_LEVELS.length - 1) retrySaferEncoder(job, String(err?.message || err));
+    else if (err?.audio && (job.audioLevel || 0) < 2) {
+      // The sound failed to convert: go again right away with simpler audio
+      // (copied as it is, then none) instead of failing the whole video.
+      console.warn(err.message);
+      job.audioLevel = (job.audioLevel || 0) + 1;
+      job.note = 'Retrying with simpler audio…';
+      runPlayback(job);
+    } else if (isEncoderError(err?.message || err) && (job.encLevel || 0) < ENCODER_LEVELS.length - 1) retrySaferEncoder(job, String(err?.message || err));
     else if (wasInterrupted(job)) failOrRetry(job, String(err?.message || err));
     else finish(job, { status: 'error', error: String(err?.message || err) });
   }
@@ -556,6 +581,9 @@ function overTarget(job, out) {
 function finish(job, patch, success = false) {
   Object.assign(job, patch);
   if (running === job) running = null;
+  // Each video gets a fresh worker: whatever the last one held in memory is
+  // freed (iPhone restarts the whole app when memory runs out).
+  if (worker) { const w = worker; worker = null; setTimeout(() => w.terminate(), 3000); }
   render(job);
   updateSummary();
   if (success) {
@@ -859,6 +887,7 @@ function render(job) {
 }
 
 function updateSummary() {
+  writePending();
   const all = [...jobs.values()].filter((j) => j.status !== 'rejected');
   summary.hidden = jobs.size === 0;
   const done = all.filter((j) => j.status === 'done');
@@ -999,6 +1028,17 @@ navigator.storage?.persist?.().catch(() => {}); // ask the browser not to clear 
       } catch {} // its file is gone
     }
     writeKept(found);
+    // Videos that were waiting or being compressed when the app was restarted.
+    // The originals can't be kept (iPhone hands them over only for this visit).
+    for (const p of lostOnStart) {
+      const job = {
+        id: `l${Date.now().toString(36)}${++seq}`, file: { name: p.name, size: p.size }, status: 'rejected',
+        error: 'The app restarted before this one finished. Please add it again.', progress: 0,
+        result: null, el: null, info: null, meta: null, plan: null, restored: true,
+      };
+      jobs.set(job.id, job);
+      render(job);
+    }
     // Other files on disk: a finished video that wasn't on the list (finished by
     // an older version, or the list was lost) is shown again; unfinished
     // leftovers are deleted to free the space.
