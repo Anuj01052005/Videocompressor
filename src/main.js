@@ -1076,7 +1076,9 @@ navigator.storage?.persist?.().catch(() => {}); // ask the browser not to clear 
         jobs.set(job.id, job);
         render(job);
         keepJob(job);
-      } else {
+      } else if (!result || Date.now() - result.lastModified > 15 * 60_000) {
+        // Only old leftovers: a file changed recently may be one that another
+        // open copy of the app (another tab) is still writing.
         await dir.removeEntry(name).catch(() => {});
       }
     }
