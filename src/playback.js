@@ -91,6 +91,7 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     try {
       const dir = await navigator.storage.getDirectory();
       fileHandle = await dir.getFileHandle(outName, { create: true });
+      if (new URLSearchParams(location.search).has('memout')) throw new Error('test'); // testing aid: in-memory result
       const writable = await fileHandle.createWritable();
       target = new StreamTarget(writable, { chunked: true, chunkSize: 4 * 1024 * 1024 });
     } catch {
@@ -419,7 +420,7 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
       ? await fileHandle.getFile()
       : new File([target.buffer], outName, { type: 'video/mp4' });
     onProgress?.(1);
-    return { file: result };
+    return { file: result, onDisk: !!fileHandle };
   } finally {
     for (const f of cleanup.reverse()) { try { f(); } catch {} }
   }

@@ -52,6 +52,24 @@ self.onmessage = async (e) => {
     } catch (err) {
       post({ type: 'probed', id: msg.id, meta: null, message: friendly(err) });
     }
+  } else if (msg.type === 'store') {
+    // Put a finished video held in memory onto disk, so it survives the app closing.
+    try {
+      const dir = await navigator.storage.getDirectory();
+      const fh = await dir.getFileHandle(msg.outName, { create: true });
+      const access = await fh.createSyncAccessHandle();
+      try {
+        access.truncate(0);
+        const CH = 8 * 1024 * 1024;
+        for (let at = 0; at < msg.file.size; at += CH) {
+          access.write(new Uint8Array(await msg.file.slice(at, at + CH).arrayBuffer()), { at });
+        }
+        access.flush();
+      } finally { access.close(); }
+      post({ type: 'stored', id: msg.id, file: await fh.getFile() });
+    } catch (err) {
+      post({ type: 'stored', id: msg.id, file: null, message: String(err?.message || err) });
+    }
   } else if (msg.type === 'cancel') {
     if (current && current.id === msg.id) {
       current.canceled = true;

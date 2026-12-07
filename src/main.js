@@ -510,6 +510,10 @@ async function runPlayback(job) {
     if (res.tooSmall) {
       onWorkerMessage({ data: { type: 'too-small', id: job.id, minBytes: res.minBytes, meta: res.meta } });
     } else {
+      // Safari without disk streaming here: the result is in memory. Put it on
+      // disk so it isn't lost if the app is closed before it's saved.
+      if (!res.onDisk) res.file = (await storeOnDisk(job, res.file)) || res.file;
+      if (job.stalled || job.removed || job.attempt !== attempt) return;
       onWorkerMessage({ data: { type: 'done', id: job.id, file: res.file, elapsed: (performance.now() - job.started) / 1000 } });
     }
   } catch (err) {
@@ -925,6 +929,35 @@ function fmtTime(s) {
   return m ? `${m}m ${String(r).padStart(2, '0')}s` : `${r}s`;
 }
 
+// Write an in-memory result to disk (OPFS) through a worker. Null if that fails.
+function storeOnDisk(job, file) {
+  return new Promise((resolve) => {
+    let w;
+    try { w = new CompressWorker(); } catch { resolve(null); return; }
+    const done = (f) => { w.terminate(); resolve(f); };
+    w.onerror = () => done(null);
+    w.onmessage = (e) => { if (e.data.type === 'stored') done(e.data.file); };
+    w.postMessage({ type: 'store', id: job.id, outName: job.outName, file });
+  });
+}
+
+// A finished MP4 (written with the index at the end) is a chain of boxes that
+// ends exactly at the end of the file with a 'moov' box; an unfinished one doesn't.
+async function isCompleteMp4(file) {
+  let at = 0, last = '';
+  for (let n = 0; at < file.size && n < 10000; n++) {
+    const h = new DataView(await file.slice(at, at + 16).arrayBuffer());
+    if (h.byteLength < 8) return false;
+    let size = h.getUint32(0);
+    last = String.fromCharCode(h.getUint8(4), h.getUint8(5), h.getUint8(6), h.getUint8(7));
+    if (size === 1) { if (h.byteLength < 16) return false; size = Number(h.getBigUint64(8)); }
+    if (size === 0) return false; // "runs to the end": never closed
+    if (size < 8) return false;
+    at += size;
+  }
+  return at === file.size && last === 'moov';
+}
+
 // ---- Finished videos survive closing the app ---------------------------
 // Each finished video's file stays on disk (OPFS) and is listed here, so it's
 // still there to save after the app is closed. Removing it (× or Clear) deletes it.
@@ -946,6 +979,7 @@ function keepJob(job) {
 }
 const unkeepJob = (job) => writeKept(readKept().filter((r) => r.id !== job.id));
 
+navigator.storage?.persist?.().catch(() => {}); // ask the browser not to clear our files
 (async () => {
   try {
     const dir = await navigator.storage.getDirectory();
@@ -965,10 +999,27 @@ const unkeepJob = (job) => writeKept(readKept().filter((r) => r.id !== job.id));
       } catch {} // its file is gone
     }
     writeKept(found);
-    // Anything else on disk is a leftover (unfinished or removed): free the space.
+    // Other files on disk: a finished video that wasn't on the list (finished by
+    // an older version, or the list was lost) is shown again; unfinished
+    // leftovers are deleted to free the space.
     const keep = new Set(found.map((r) => r.outName));
-    for await (const [name] of dir.entries()) {
-      if (name.endsWith('-compressed.mp4') && !keep.has(name) && ![...jobs.values()].some((j) => j.outName === name)) {
+    const hist = history.all();
+    for await (const [name, handle] of dir.entries()) {
+      if (!name.endsWith('-compressed.mp4') || keep.has(name) || [...jobs.values()].some((j) => j.outName === name)) continue;
+      let result = null;
+      try { result = await handle.getFile(); } catch {}
+      if (result && result.size > 0 && await isCompleteMp4(result).catch(() => false)) {
+        const base = name.replace(/^j[^-]*-/, '').replace(/-compressed\.mp4$/, '');
+        const h = hist.find((e) => e.after === result.size && e.name.startsWith(base)) || hist.find((e) => e.after === result.size);
+        const job = {
+          id: `r${Date.now().toString(36)}${++seq}`, file: { name: h?.name || `${base}.mov`, size: h?.before || result.size },
+          status: 'done', progress: 1, result, outName: name, el: null, info: null, meta: null, plan: null,
+          elapsed: h?.seconds || 0, note: null, saved: false, attempts: 0, restored: true,
+        };
+        jobs.set(job.id, job);
+        render(job);
+        keepJob(job);
+      } else {
         await dir.removeEntry(name).catch(() => {});
       }
     }
