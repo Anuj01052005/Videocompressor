@@ -2,9 +2,10 @@
 //
 // Safari's video *player* can often show formats that its WebCodecs decoder
 // can't (ProRes on iPhone Pro). So we play the video silently, grab each frame
-// as it's shown, and feed it to the same hardware encoder. This runs at
-// playback speed (a 15 s clip takes about 15 s). If you leave the app, the
-// video pauses and simply carries on when you come back: no progress is lost.
+// as it's shown, and feed it to the same hardware encoder. This runs at about
+// playback speed; frames the player skips are fetched by seeking. If you leave
+// the app, the video pauses and simply carries on when you come back: no
+// progress is lost.
 //
 // Audio is handled by Mediabunny (copied untouched when possible).
 
@@ -230,15 +231,32 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
         video.addEventListener('seeked', onSeeked);
         video.currentTime = t;
       });
-      let verified = 0, corrected = 0;
-      video.pause();
-      for (let k = 0; k < total; k++) {
-        checkAbort();
-        while (control.paused || document.hidden) { await sleep(250); checkAbort(); }
-        // Aim at the middle of the first source frame inside this output frame.
-        // (The middle of the output frame lands exactly between two source
-        // frames when going from 60 to 30 fps, and the browser then picks either.)
-        const t = Math.min(m.duration - 0.001, k * frameDur + 0.5 * Math.min(frameDur, srcFrameDur));
+      // The moment output frame k is taken from: the middle of the first source
+      // frame inside it. (The middle of the output frame lands exactly between
+      // two source frames when going from 60 to 30 fps, and the browser then
+      // picks either.)
+      const tAt = (k) => Math.min(m.duration - 0.001, k * frameDur + 0.5 * Math.min(frameDur, srcFrameDur));
+      const tol = Math.min(0.004, srcFrameDur * 0.25);
+
+      // Frames go to the encoder through a short queue, so playback never waits
+      // for it (a frame drawn to the canvas is copied the moment it's queued).
+      let pending = Promise.resolve(), inFlight = 0, encErr = null;
+      const sampleOf = (k) => new VideoSample(canvas, { timestamp: k * frameDur, duration: frameDur });
+      const submit = (k, sample = sampleOf(k)) => {
+        inFlight++;
+        pending = pending
+          .then(() => (encErr ? null : videoSource.add(sample)))
+          .catch((e) => { encErr = encErr || e; })
+          .finally(() => { sample.close(); inFlight--; });
+        grabbed++;
+        onProgress?.(Math.min(0.99, (k + 1) / total));
+      };
+      const drain = async (max) => { while (inFlight > max) { await pending; } if (encErr) throw encErr; };
+
+      // Slow but exact: seek to the frame, check it's the right one, encode it.
+      let verified = 0, corrected = 0, bySeek = 0;
+      const seekFrame = async (k) => {
+        const t = tAt(k);
         let mt = await seekTo(t);
         // The right frame starts within one source frame before t.
         const early = (x) => x < t - srcFrameDur - 0.002;
@@ -250,10 +268,103 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
         }
         if (mt !== null) verified++;
         // Without timestamps to go on, fall back to comparing pictures.
-        await encodeFrame(k, mt === null, () => seekTo(Math.min(m.duration - 0.001, t + 0.25 * srcFrameDur)));
+        await drawFresh(k, mt === null, () => seekTo(Math.min(m.duration - 0.001, t + 0.25 * srcFrameDur)));
+        submit(k);
+        bySeek++;
+        await drain(4);
+      };
+
+      // Fast: play the video and take each frame as it's shown. The shown
+      // frame's timestamp says exactly which frame it is, so a frame Safari
+      // skips is noticed and fetched by seeking, and playback slows down if
+      // that keeps happening. Seeking every frame takes about a second per
+      // frame on iPhone; this runs at about playback speed.
+      const seekOnly = !rvfc || new URLSearchParams(location.search).has('seekonly'); // testing aid
+      let next = 0, rate = 1, stalls = 0, byPlay = 0, gaps = 0;
+      video.pause();
+      while (next < total) {
+        checkAbort();
+        while (control.paused || document.hidden) { await sleep(250); checkAbort(); }
+        if (seekOnly || stalls >= 3) { await seekFrame(next++); continue; }
+
+        const why = await new Promise((resolve) => {
+          let stopped = false, clean = 0, lastFrameAt = performance.now();
+          // The newest frame is held back until the one after it shows up in
+          // order: if a frame was skipped, the browser may have drawn that
+          // newer picture instead, so the held frame is fetched by seeking.
+          let held = null;
+          const commit = () => { for (const [k, smp] of held.items) { submit(k, smp); byPlay++; } held = null; };
+          const stop = (w) => {
+            if (stopped) return;
+            stopped = true;
+            if (held && w === 'done') commit();
+            if (held) { for (const [, smp] of held.items) smp.close(); next = held.items[0][0]; held = null; }
+            clearInterval(watch);
+            video.onended = null;
+            signal?.removeEventListener('abort', onAbort);
+            video.pause();
+            resolve(w);
+          };
+          const onAbort = () => stop('abort');
+          signal?.addEventListener('abort', onAbort);
+          const onFrame = (_now, md) => {
+            if (stopped) return;
+            lastFrameAt = performance.now();
+            const mt = md.mediaTime;
+            if (held) {
+              if (mt > held.mt + srcFrameDur + tol || mt < held.mt - tol) return stop('gap');
+              if (mt > held.mt + tol) commit();
+            }
+            if (inFlight > 6) return stop('busy');
+            if (control.paused || document.hidden) return stop('paused');
+            // An output frame whose moment is before this frame was skipped.
+            if (tAt(next) < mt - tol) return stop('gap');
+            if (tAt(next) < mt + srcFrameDur - tol) {
+              // The player already moved on: the picture drawn now could be
+              // the next frame, not this one.
+              if (video.currentTime > mt + srcFrameDur - tol) return stop('gap');
+              ctx.drawImage(video, 0, 0, s.outW, s.outH);
+              // Same picture as last time while things are moving: Safari
+              // handed over the old frame. Fetch this one by seeking.
+              if (!NOCHECK && next >= skipChecksUntil) {
+                const g = grey();
+                if (prevGrey) {
+                  const d = diff(g, prevGrey);
+                  if (motion > 0.4 && d < motion * 0.25) return stop('gap');
+                  motion = motion ? motion * 0.85 + d * 0.15 : d;
+                }
+                prevGrey = g;
+              }
+              held = { mt, items: [] };
+              do { held.items.push([next, sampleOf(next)]); next++; } while (next < total && tAt(next) < mt + srcFrameDur - tol);
+              // Smooth for a while: try going faster again.
+              if (++clean % 120 === 0 && rate < 1) video.playbackRate = rate = Math.min(1, rate * 1.5);
+            }
+            if (next >= total) return stop('done');
+            video.requestVideoFrameCallback(onFrame);
+          };
+          video.requestVideoFrameCallback(onFrame);
+          video.onended = () => setTimeout(() => stop('ended'), 200);
+          const watch = setInterval(() => { if (performance.now() - lastFrameAt > 3000) stop('stalled'); }, 500);
+          video.playbackRate = rate;
+          video.play().catch(() => stop('stalled'));
+        });
+
+        checkAbort();
+        if (why === 'busy') await drain(1);
+        else if (why === 'stalled') { stalls++; await seekFrame(next++); }
+        else if (why === 'ended') { while (next < total) { checkAbort(); await seekFrame(next++); } }
+        else if (why === 'gap') {
+          gaps++;
+          rate = Math.max(0.25, rate * 0.6);
+          // Fetch the skipped frames and the one on screen, then play on.
+          const upTo = video.currentTime;
+          do { checkAbort(); await seekFrame(next++); } while (next < total && tAt(next) < upTo + srcFrameDur - tol);
+        }
       }
-      console.info('[playback] verified', verified, 'corrected', corrected);
-      console.info('[playback] frames', total, 'stale fixed', staleFixed, 'kept as still', staleLeft);
+      await drain(0);
+      console.info('[playback] frames', total, 'played', byPlay, 'seeked', bySeek, 'gaps', gaps, 'final rate', rate);
+      console.info('[playback] verified', verified, 'corrected', corrected, 'stale fixed', staleFixed, 'kept as still', staleLeft);
     } else {
       // Long-GOP video (H.264/HEVC that Safari's decoder rejected): play it and
       // capture frames, snapping each to the output frame grid.
