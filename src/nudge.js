@@ -1,6 +1,5 @@
-// "It's done" nudges: chime, haptic tap, vibration, notification, and toasts.
+// "It's done" feedback: a chime, a haptic tap, vibration, and toasts.
 import { wavUrl } from './wav.js';
-import { isKeepAliveOn, startKeepAlive } from './background.js';
 
 let chime = null;
 function getChime() {
@@ -10,9 +9,26 @@ function getChime() {
     const t = i / rate;
     return Math.sin(2 * Math.PI * f * t) * vol * Math.min(1, t * 40) * Math.exp(-t * 6);
   });
-  chime = new Audio(wavUrl(Float32Array.from([...tone(880, 0.18, 0.6), ...tone(1318.5, 0.45, 0.6)]), rate));
+  chime = new Audio(wavUrl(Float32Array.from([...tone(880, 0.18, 0.8), ...tone(1318.5, 0.45, 0.8)]), rate));
   chime.preload = 'auto';
+  chime.setAttribute('playsinline', '');
   return chime;
+}
+
+// iPhone only lets a page play sound after the person has tapped something,
+// and only for audio that was started during such a tap. So on the first taps
+// we play the chime silently once; after that it can play by itself.
+let unlocked = false;
+export function unlockSound() {
+  if (unlocked) return;
+  const c = getChime();
+  c.muted = true;
+  c.play().then(() => {
+    c.pause();
+    c.currentTime = 0;
+    c.muted = false;
+    unlocked = true;
+  }).catch(() => { c.muted = false; });
 }
 
 export function nudge({ sound = true } = {}) {
@@ -21,36 +37,11 @@ export function nudge({ sound = true } = {}) {
   // Vibration (Android and others; iPhone doesn't support it).
   try { navigator.vibrate?.([120, 80, 120]); } catch {}
   if (sound) {
-    const keep = isKeepAliveOn();
     const c = getChime();
+    c.muted = false;
     c.currentTime = 0;
     c.play().catch(() => {});
-    // On iPhone a new sound can pause the background sound; resume it.
-    if (keep) c.onended = () => startKeepAlive();
   }
-}
-
-export function notifyPermission() {
-  if (!('Notification' in self)) return 'unsupported';
-  return Notification.permission;
-}
-
-export async function askNotifyPermission() {
-  if (!('Notification' in self)) return 'unsupported';
-  if (Notification.permission === 'default') {
-    try { return await Notification.requestPermission(); } catch { return 'denied'; }
-  }
-  return Notification.permission;
-}
-
-export async function notify(title, body) {
-  if (notifyPermission() !== 'granted') return;
-  const opts = { body, icon: './icon-192.png', badge: './icon-192.png', tag: 'squeeze-done' };
-  try {
-    const reg = await navigator.serviceWorker?.getRegistration();
-    if (reg) return await reg.showNotification(title, opts);
-  } catch {}
-  try { new Notification(title, opts); } catch {}
 }
 
 let toastTimer = null;

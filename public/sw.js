@@ -1,5 +1,5 @@
 // Minimal offline cache: the app works without a connection after first visit.
-const CACHE = 'squeeze-v2';
+const CACHE = 'squeeze-v3';
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => {
   e.waitUntil((async () => {
@@ -22,12 +22,3 @@ self.addEventListener('fetch', (e) => {
   })());
 });
 
-// Tapping a "done" notification opens the app.
-self.addEventListener('notificationclick', (e) => {
-  e.notification.close();
-  e.waitUntil((async () => {
-    const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    if (all[0]) return all[0].focus();
-    return self.clients.openWindow('./');
-  })());
-});

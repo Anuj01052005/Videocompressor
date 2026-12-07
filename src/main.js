@@ -1,10 +1,10 @@
 import './style.css';
 import CompressWorker from './worker.js?worker';
 import { pickSettings, estimateBytes } from './sizing.js';
-import { startKeepAlive, stopKeepAlive, updateKeepAlive, startScreenOn, stopScreenOn } from './background.js';
+import { startScreenOn, stopScreenOn } from './background.js';
 import * as history from './history.js';
 import { compressViaPlayback } from './playback.js';
-import { nudge, showToast, notify, notifyPermission, askNotifyPermission } from './nudge.js';
+import { nudge, showToast, unlockSound } from './nudge.js';
 
 const MAX_BYTES = 2 * 1024 ** 3; // 2 GB hard limit per file
 const MB = 1024 * 1024;
@@ -39,7 +39,7 @@ let seq = 0;
 // ---- Settings (remembered between visits) --------------------------------
 
 const settings = Object.assign(
-  { mode: 'auto', targetMB: 50, background: true, notify: false },
+  { mode: 'auto', targetMB: 50, sound: true },
   JSON.parse(localStorage.getItem('squeeze.settings') || '{}'),
 );
 const saveSettings = () => localStorage.setItem('squeeze.settings', JSON.stringify(settings));
@@ -58,18 +58,7 @@ function renderSettings() {
   $('#mode-auto-hint').hidden = settings.mode !== 'auto';
   $('#target-mb').value = settings.targetMB;
   for (const c of document.querySelectorAll('.chip')) c.classList.toggle('on', +c.dataset.mb === settings.targetMB);
-  $('#opt-bg').checked = settings.background;
-  $('#opt-notify').checked = settings.notify && notifyPermission() !== 'denied';
-  const perm = notifyPermission();
-  $('#bg-hint').textContent = IS_IOS
-    ? (settings.background
-      ? 'Keeps working in other tabs. If iPhone interrupts it, that video restarts when you come back.'
-      : 'Pauses when you leave and continues where it stopped when you come back.')
-    : 'Switch tabs or apps while it works';
-  $('#notify-hint').textContent =
-    perm === 'unsupported' ? 'Sound when finished. For notifications, add this app to your Home Screen first.'
-    : perm === 'denied' ? 'Notifications are blocked in Settings. You’ll still get a sound.'
-    : 'Sound and notification when finished';
+  $('#opt-sound').checked = settings.sound;
 }
 
 function settingsChanged() {
@@ -98,21 +87,10 @@ $('#target-mb').addEventListener('change', (e) => {
 for (const c of document.querySelectorAll('.chip')) {
   c.addEventListener('click', () => { settings.targetMB = +c.dataset.mb; settingsChanged(); });
 }
-$('#opt-bg').addEventListener('change', (e) => {
-  settings.background = e.target.checked;
+$('#opt-sound').addEventListener('change', (e) => {
+  settings.sound = e.target.checked;
   saveSettings();
-  renderSettings();
-  if (!settings.background) stopKeepAlive();
-  else if (running) startKeepAlive();
-});
-$('#opt-notify').addEventListener('change', async (e) => {
-  settings.notify = e.target.checked;
-  if (settings.notify) {
-    await askNotifyPermission();
-    nudge({ sound: true }); // a test, and it unlocks sound playback on iPhone
-  }
-  saveSettings();
-  renderSettings();
+  if (settings.sound) { unlockSound(); nudge({ sound: true }); } // a test chime
 });
 renderSettings();
 
@@ -135,9 +113,10 @@ checkSupport();
 // Tapping "Choose videos" counts as a user gesture: start background audio then,
 // because iPhone only allows it to start from a tap.
 $('#drop').addEventListener('click', () => {
-  if (settings.background) startKeepAlive();
   startScreenOn(); // also needs a tap to start on iPhone
 });
+// Any tap lets iPhone play the "done" chime later.
+document.addEventListener('pointerdown', () => { if (settings.sound) unlockSound(); }, { capture: true });
 
 // ---- Sleep mode: black screen with a small progress line -----------------
 // For leaving the phone on the charger overnight. The screen stays on (iPhone
@@ -146,7 +125,6 @@ const sleepEl = $('#sleep');
 let sleepTimer = null;
 function enterSleep() {
   startScreenOn();
-  if (settings.background) startKeepAlive();
   sleepEl.hidden = false;
   updateSleep();
   clearInterval(sleepTimer);
@@ -210,7 +188,6 @@ function addFiles(files) {
     jobs.set(id, job);
     render(job);
   }
-  if (!running && queue.length && settings.background) startKeepAlive();
   nextProbe();
   updateSummary();
   pump();
@@ -299,7 +276,7 @@ function pump() {
   if (running) return;
   if (isPaused()) return;
   // On iPhone, a video that already failed while away waits until you're back.
-  if (IS_IOS && document.hidden && (!settings.background || queue[0]?.interrupted)) return;
+  if (IS_IOS && document.hidden) return; // iPhone can't compress in the background
   const sinceVisible = Date.now() - lastVisibleAt;
   if (queue[0]?.interrupted && sinceVisible < RETURN_GRACE_MS) {
     setTimeout(pump, RETURN_GRACE_MS - sinceVisible + 50);
@@ -308,7 +285,6 @@ function pump() {
   const job = queue.shift();
   if (!job) {
     releaseWakeLock();
-    stopKeepAlive();
     keepOpen.hidden = true;
     updateSummary();
     return;
@@ -328,14 +304,9 @@ function pump() {
   render(job);
   keepOpen.hidden = false;
   keepOpen.textContent = IS_IOS
-    ? (settings.background
-      ? 'You can switch tabs. Locking the phone stops it, so for overnight use 🌙 Sleep mode.'
-      : 'Compression pauses when you leave and continues when you come back. For overnight use 🌙 Sleep mode.')
-    : settings.background
-      ? 'You can switch tabs while it works.'
-      : 'Keep this tab open while compressing, or turn on “Keep going when I leave”.';
+    ? 'Compression pauses if you leave the app and continues when you come back. For overnight, use 🌙 Sleep mode on the charger.'
+    : 'You can switch tabs while it works.';
   requestWakeLock();
-  if (settings.background) startKeepAlive();
   job.stalled = false;
   if (job.usePlayback || FORCE_PLAYBACK) { runPlayback(job); return; }
   getWorker().postMessage({ type: 'compress', id: job.id, file: job.file, outName: job.outName, settings: jobSettings(job) });
@@ -355,7 +326,6 @@ function onWorkerMessage(e) {
       job.progress = m.progress;
       job.elapsed = m.elapsed;
       render(job);
-      updateKeepAlive(`Compressing ${Math.floor(m.progress * 100)}%`, job.file.name);
       updateSleep();
       break;
     case 'too-small':
@@ -461,7 +431,6 @@ async function runPlayback(job) {
         job.progress = p;
         job.elapsed = (performance.now() - job.started) / 1000;
         render(job);
-        updateKeepAlive(`Compressing ${Math.floor(p * 100)}%`, job.file.name);
         updateSleep();
       },
     });
@@ -523,14 +492,7 @@ function finish(job, patch, success = false) {
       date: Date.now(),
     });
     renderHistory();
-    const left = queue.length;
-    const body = job.result === job.file
-      ? `${job.file.name}: kept the original`
-      : `${job.file.name}: ${fmtBytes(job.file.size)} → ${fmtBytes(job.result.size)}`;
-    if (settings.notify) {
-      nudge({ sound: true });
-      if (document.hidden) notify(left ? 'Video compressed' : 'All videos compressed', body);
-    }
+    if (settings.sound) nudge({ sound: true });
   }
   pump();
 }
@@ -542,7 +504,7 @@ const releaseWakeLock = () => { stopScreenOn(); exitSleep(); };
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     if (running) running.wasHidden = true;
-    if (IS_IOS && !settings.background) { autoPaused = true; applyPause(); }
+    if (IS_IOS) { autoPaused = true; applyPause(); }
   } else {
     lastVisibleAt = Date.now();
     if (running) { running.lastActivity = Date.now(); requestWakeLock(); }
