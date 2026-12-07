@@ -212,7 +212,7 @@ drop.addEventListener('drop', (e) => addFiles([...(e.dataTransfer?.files || [])]
 
 function addFiles(files) {
   for (const file of files) {
-    const id = `j${++seq}`;
+    const id = `j${Date.now().toString(36)}${++seq}`;
     const job = {
       id, file, status: 'queued', progress: 0, result: null, error: null,
       outName: `${id}-${baseName(file.name)}-compressed.mp4`,
@@ -565,6 +565,7 @@ function finish(job, patch, success = false) {
       date: Date.now(),
     });
     renderHistory();
+    keepJob(job);
     if (settings.sound) nudge({ sound: true });
   }
   pump();
@@ -668,7 +669,7 @@ async function saveJobs(doneJobs) {
       await navigator.share({ files });
       showToast(many ? `${files.length} videos saved ✓` : 'Video saved ✓',
         'Find it in your Photos app (or in Files, if you picked Save to Files).');
-      for (const j of doneJobs) { j.saved = true; render(j); }
+      for (const j of doneJobs) { j.saved = true; render(j); keepJob(j); }
       return;
     } catch (err) {
       if (err?.name === 'AbortError') return; // user closed the share sheet
@@ -681,7 +682,7 @@ async function saveJobs(doneJobs) {
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
     await new Promise((r) => setTimeout(r, 400));
   }
-  for (const j of doneJobs) { j.saved = true; render(j); }
+  for (const j of doneJobs) { j.saved = true; render(j); keepJob(j); }
   showToast(many ? `${files.length} videos downloaded ✓` : 'Video downloaded ✓', 'Check your Downloads.');
 }
 
@@ -715,6 +716,7 @@ function removeJob(job) {
   const qi = queue.indexOf(job);
   if (qi >= 0) queue.splice(qi, 1);
   if (job.status === 'done' && job.result !== job.file) deleteOutputHere(job.outName);
+  unkeepJob(job);
   job.el?.remove();
   jobs.delete(job.id);
   updateSummary();
@@ -923,13 +925,54 @@ function fmtTime(s) {
   return m ? `${m}m ${String(r).padStart(2, '0')}s` : `${r}s`;
 }
 
-// Leftover outputs from a previous visit take up storage: clear them.
+// ---- Finished videos survive closing the app ---------------------------
+// Each finished video's file stays on disk (OPFS) and is listed here, so it's
+// still there to save after the app is closed. Removing it (× or Clear) deletes it.
+const KEPT_KEY = 'squeeze.kept';
+const readKept = () => { try { return JSON.parse(localStorage.getItem(KEPT_KEY) || '[]'); } catch { return []; } };
+const writeKept = (list) => { try { localStorage.setItem(KEPT_KEY, JSON.stringify(list)); } catch {} };
+function keepJob(job) {
+  if (job.status !== 'done' || !job.result || job.result === job.file) return;
+  const i = job.info || {}, m = job.meta || {};
+  const rec = {
+    id: job.id, outName: job.outName, name: job.file.name, size: job.file.size,
+    elapsed: job.elapsed || 0, saved: !!job.saved, note: job.note || null,
+    info: {
+      width: i.width ?? m.width, height: i.height ?? m.height, duration: i.duration ?? m.duration,
+      fps: i.fps ?? m.fps, outW: i.outW, outH: i.outH, outFps: i.outFps,
+    },
+  };
+  writeKept([...readKept().filter((r) => r.id !== job.id), rec]);
+}
+const unkeepJob = (job) => writeKept(readKept().filter((r) => r.id !== job.id));
+
 (async () => {
   try {
     const dir = await navigator.storage.getDirectory();
-    for await (const [name] of dir.entries()) {
-      if (name.endsWith('-compressed.mp4')) await dir.removeEntry(name).catch(() => {});
+    const kept = readKept();
+    const found = [];
+    for (const r of kept) {
+      try {
+        const result = await (await dir.getFileHandle(r.outName)).getFile();
+        const job = {
+          id: r.id, file: { name: r.name, size: r.size }, status: 'done', progress: 1, result,
+          outName: r.outName, el: null, info: r.info, meta: null, plan: null, elapsed: r.elapsed,
+          note: r.note, saved: r.saved, attempts: 0, restored: true,
+        };
+        jobs.set(job.id, job);
+        render(job);
+        found.push(r);
+      } catch {} // its file is gone
     }
+    writeKept(found);
+    // Anything else on disk is a leftover (unfinished or removed): free the space.
+    const keep = new Set(found.map((r) => r.outName));
+    for await (const [name] of dir.entries()) {
+      if (name.endsWith('-compressed.mp4') && !keep.has(name) && ![...jobs.values()].some((j) => j.outName === name)) {
+        await dir.removeEntry(name).catch(() => {});
+      }
+    }
+    updateSummary();
   } catch {}
 })();
 
