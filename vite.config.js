@@ -10,6 +10,7 @@ export default defineConfig({
   worker: { format: 'es', rollupOptions: { output: stable } },
   build: {
     target: 'es2022',
-    rollupOptions: { output: { chunkFileNames: 'assets/[name].js' } },
+    // The stylesheet keeps its name too, so an old open copy never asks for a file a deploy removed.
+    rollupOptions: { output: { chunkFileNames: 'assets/[name].js', assetFileNames: 'assets/[name][extname]' } },
   },
 });

@@ -170,10 +170,6 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
 
     // Audio: let a Conversion copy (or re-encode) it into the same output.
     let audioConv = null;
-    let sourceCodec = null;
-    try {
-      sourceCodec = await (await input.getPrimaryVideoTrack())?.getCodec?.();
-    } catch {}
     try {
       // ProRes clips carry raw (PCM) audio, which can be half the file: turn it
       // into AAC when the device can; otherwise copy it as it is.
@@ -259,7 +255,8 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
     // frame. Real camera video never repeats a picture exactly, so this means
     // Safari stopped handing over new pictures. Such frames are never kept.
     let lastPic = null, lastSrc = -1, stillRun = 0, unfrozen = 0;
-    const isFrozen = (g, src) => !NOCHECK && lastPic && src !== lastSrc && diff(g, lastPic) < 0.02;
+    // Only counts after real motion: a black or static start is not a freeze.
+    const isFrozen = (g, src) => !NOCHECK && lastPic && motion > 0.4 && src !== lastSrc && diff(g, lastPic) < 0.02;
     const nextPaint = (ms) => new Promise((r) => {
       let done = false; const f = () => { if (!done) { done = true; r(); } };
       if ('requestVideoFrameCallback' in video) video.requestVideoFrameCallback(f);
@@ -376,8 +373,9 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
         let g = grey();
         if (isFrozen(g, src)) {
           // Jolt the player: seek to a neighbouring frame and back, waiting a
-          // little longer each time, and briefly play.
-          for (let i = 0; i < 4 && isFrozen(g, src); i++) {
+          // little longer each time, and briefly play. Only the first few frames
+          // of a still run are jolted; after that the picture is taken as it is.
+          for (let i = 0; i < 4 && isFrozen(g, src) && stillRun < 3; i++) {
             checkAbort();
             const away = k > 0 ? t - srcFrameDur : Math.min(m.duration - 0.001, t + srcFrameDur);
             await seekTo(away);
@@ -388,14 +386,21 @@ export async function compressViaPlayback({ file, outName, settings, meta, onInf
             g = grey();
           }
           if (isFrozen(g, src)) {
-            // Still the same picture. A real still moment is possible for a
-            // short while; much longer means Safari is stuck: stop rather than
-            // save a frozen video.
-            if (++stillRun > 25) {
+            // Still the same picture. A still moment of a few seconds is possible;
+            // much longer means Safari is stuck: stop rather than save a frozen video.
+            if (++stillRun > 150) {
               throw Object.assign(new Error('Safari stopped showing new pictures of this video, so it was stopped instead of saving a frozen video.'), { frozen: true });
             }
           } else { stillRun = 0; unfrozen++; }
         } else stillRun = 0;
+        // Keep the motion estimate current (used to tell a freeze from a still).
+        if (lastPic && src !== lastSrc && !NOCHECK) {
+          const d = diff(g, lastPic);
+          // A stale-looking picture must not lower the motion estimate, or a
+          // freeze would stop being recognised after a few frames.
+          const stale = motion > 0.4 && d < motion * 0.25;
+          if (!stale) motion = motion ? motion * 0.85 + d * 0.15 : d;
+        }
         lastPic = g; lastSrc = src;
         submit(k);
         bySeek++;
